@@ -56,6 +56,15 @@ uv run pytest -m "e2e and modal"                   # a Modal account
 uv run pytest -m e2e tests/e2e/test_cookbooks.py   # the cookbooks
 ```
 
+The Codex checkpoint scenarios run with a working Linux bubblewrap workspace, including on
+hosts with unprivileged user namespaces. Supply the native Codex 0.171.0 binary to exercise
+the app-server against the local Responses fixture. The sandbox CI job installs that release.
+
+```bash
+HUD_TEST_CODEX_BIN=/path/to/codex/bin/codex \
+  uv run pytest -m "e2e and sandbox" tests/agents/test_codex_checkpoint.py
+```
+
 ### Writing Tests
 
 Write a test only when it would catch a break a user would notice; a change

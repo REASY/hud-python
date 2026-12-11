@@ -17,12 +17,15 @@ from hud.agents.cli import (
     resolve_executable,
     run_jsonl,
 )
+from hud.agents.codex.checkpoint import CodexThread, CodexThreadError
 from hud.agents.types import AgentStep, CodexCLIConfig, ToolStep
 from hud.telemetry.context import get_trace_headers
-from hud.types import Step, TextContent, ToolCall, ToolResult
+from hud.types import PromptMessage, Step, TextContent, ToolCall, ToolResult
 from hud.utils.time import now_iso
 
 if TYPE_CHECKING:
+    from hud.agents.cli import ModelEndpoint
+    from hud.agents.codex.checkpoint import CodexContinuation
     from hud.capabilities.ssh import SSHClient
     from hud.eval.run import Run
 
@@ -49,6 +52,7 @@ class CodexEvents:
         self.model = model
         self.agent_started_at = started_at
         self.item_started_at: dict[str, str] = {}
+        self.pending_setup_prompt: list[PromptMessage] | None = None
         self.saw_completion = False
         self.error: str | None = None
 
@@ -75,6 +79,8 @@ class CodexEvents:
                 self.error = event["error"]["message"]
             case "error":
                 self.error = event["message"]
+            case _:
+                return
 
     def finish(self, *, returncode: int, stderr: str) -> None:
         trace = self.run.trace
@@ -89,6 +95,55 @@ class CodexEvents:
             trace.extra["stderr"] = stderr
         if error is not None:
             raise RuntimeError(error)
+
+    def record_server_item(self, item: dict[str, Any]) -> None:
+        """Record a completed app-server item using the same HUD step types as CLI execution."""
+        kind = item["type"]
+        if kind == "userMessage":
+            messages = [
+                PromptMessage(role="user", content=TextContent(type="text", text=entry["text"]))
+                for entry in item["content"]
+                if entry["type"] == "text"
+            ]
+            setup_prompt, self.pending_setup_prompt = self.pending_setup_prompt, None
+            if messages != setup_prompt:
+                self.run.record(Step(source="user", messages=messages))
+            return
+        if kind == "agentMessage":
+            item = {"id": item["id"], "type": "agent_message", "text": item["text"]}
+        elif kind == "reasoning":
+            item = {
+                "id": item["id"],
+                "type": kind,
+                "text": "\n".join(item.get("summary") or item.get("content") or []),
+            }
+        elif kind == "commandExecution":
+            item = {
+                "id": item["id"],
+                "type": "command_execution",
+                "command": item["command"],
+                "status": item["status"],
+                "exit_code": item.get("exitCode"),
+                "aggregated_output": item.get("aggregatedOutput") or "",
+            }
+        elif kind == "fileChange":
+            item = {
+                "id": item["id"],
+                "type": "file_change",
+                "status": item["status"],
+                "changes": [
+                    {"kind": change["kind"]["type"], "path": change["path"]}
+                    for change in item["changes"]
+                ],
+            }
+        elif kind == "mcpToolCall":
+            result = item.get("result")
+            if result is not None and "structuredContent" in result:
+                result = {**result, "structured_content": result["structuredContent"]}
+            item = {**item, "type": "mcp_tool_call", "result": result}
+        elif kind == "webSearch":
+            item = {**item, "type": "web_search", "action": item.get("action")}
+        self.record(item, now_iso())
 
     def record(self, item: dict[str, Any], received_at: str) -> None:
         item_id = item["id"]
@@ -169,7 +224,7 @@ class CodexEvents:
                     provider_name=f"{item['server']}.{item['tool']}",
                     arguments=item["arguments"],
                 )
-                raw_result = item.get("result") or {}
+                raw_result: dict[str, Any] = item.get("result") or {}
                 error = item.get("error")
                 result = ToolResult.model_validate(
                     {
@@ -217,14 +272,11 @@ class CodexCLIAgent(CLIAgent[CodexCLIConfig]):
     config_cls = CodexCLIConfig
     provider = "openai"
 
-    async def __call__(self, run: Run) -> None:
-        endpoint = model_endpoint(run, self.provider, gateway=self.config.gateway)
-        ssh = cast("SSHClient", await run.client.open("ssh"))
-        connection = endpoint.connection if endpoint is not None else None
+    async def _executable(self, ssh: SSHClient, run: Run, *, guarded: bool) -> str:
         executable = await resolve_executable(
             ssh, "codex", _MANAGED_CODEX_PATHS, run.runtime_config
         )
-        if connection is not None:
+        if guarded:
             # A launcher script (the npm package's Node shim) runs the real client as a
             # child, which the connection refuses; without this Codex retries silently.
             head = await ssh.run(
@@ -236,22 +288,13 @@ class CodexCLIAgent(CLIAgent[CodexCLIConfig]):
                     "connection only reaches the launched process; put the native codex "
                     "binary on PATH or provide the managed runtime bundle"
                 )
+        return executable
+
+    def _options(
+        self, run: Run, endpoint: ModelEndpoint | None
+    ) -> tuple[list[str], dict[str, str]]:
         env: dict[str, str] = {}
-        args = [
-            executable,
-            "exec",
-            "--json",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--color",
-            "never",
-            "--sandbox",
-            # The workspace already isolates a guarded process; Codex's inner sandbox would
-            # block the relay socket it needs.
-            "danger-full-access" if connection is not None else self.config.sandbox,
-            "--model",
-            self.config.model,
-        ]
+        args: list[str] = []
         if self.config.reasoning_effort is not None:
             args.extend(
                 ["-c", f"model_reasoning_effort={json.dumps(self.config.reasoning_effort)}"]
@@ -297,6 +340,79 @@ class CodexCLIAgent(CLIAgent[CodexCLIConfig]):
                 headers = _toml_table(endpoint.headers)
                 args.extend(["-c", f"model_providers.inference.http_headers={headers}"])
 
+        return args, env
+
+    async def open_thread(
+        self, run: Run, *, checkpoint: CodexContinuation | None = None
+    ) -> CodexThread:
+        """Open or resume a persistent Codex thread through this run's inference connection."""
+        connection = run.connections.get("inference")
+        if connection is None:
+            raise CodexThreadError(
+                "Checkpoint-aware Codex requires a process-bound inference connection"
+            )
+        if connection not in run.client.connections:
+            raise CodexThreadError("The inference connection is not bound to this guest session")
+        ssh = cast("SSHClient", await run.client.open("ssh"))
+        if ssh.capability.params.get("process_connections") is not True:
+            raise CodexThreadError(
+                "Checkpoint-aware Codex requires a process-guarded SSH workspace"
+            )
+        if ssh.capability.params.get("shell", "bash") in WINDOWS_SHELLS:
+            raise CodexThreadError("Checkpoint-aware Codex requires a Linux workspace")
+        executable = await self._executable(ssh, run, guarded=True)
+        endpoint = model_endpoint(run, self.provider, gateway=self.config.gateway)
+        options, env = self._options(run, endpoint)
+        args = [
+            executable,
+            *options,
+            "-c",
+            f"model={json.dumps(self.config.model)}",
+            "-c",
+            "model_providers.inference.supports_websockets=false",
+            "-c",
+            "model_providers.inference.request_max_retries=0",
+            "-c",
+            "model_providers.inference.stream_max_retries=0",
+            "app-server",
+            "--listen",
+            "stdio://",
+        ]
+        events = CodexEvents(run, model=self.config.model, started_at=now_iso())
+        if checkpoint is None and run.prompt is not None:
+            events.pending_setup_prompt = run.prompt_messages
+        return await CodexThread.open(
+            run,
+            ssh,
+            connection,
+            argv=args,
+            environment=env,
+            checkpoint=checkpoint,
+            record_item=events.record_server_item,
+        )
+
+    async def __call__(self, run: Run) -> None:
+        endpoint = model_endpoint(run, self.provider, gateway=self.config.gateway)
+        ssh = cast("SSHClient", await run.client.open("ssh"))
+        connection = endpoint.connection if endpoint is not None else None
+        executable = await self._executable(ssh, run, guarded=connection is not None)
+        args = [
+            executable,
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "--sandbox",
+            # The workspace already isolates a guarded process; Codex's inner sandbox would
+            # block the relay socket it needs.
+            "danger-full-access" if connection is not None else self.config.sandbox,
+            "--model",
+            self.config.model,
+        ]
+        options, env = self._options(run, endpoint)
+        args.extend(options)
         args.append("-")
         # Injected credentials get a throwaway CODEX_HOME; otherwise an ambient login applies.
         if ssh.capability.params.get("shell", "bash") in WINDOWS_SHELLS:

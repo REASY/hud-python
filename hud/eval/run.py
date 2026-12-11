@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import logging
 import traceback
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pydantic import ValidationError
@@ -113,17 +115,16 @@ def parent_trace(trace_id: str) -> uuid.UUID | None:
         return None
 
 
-def _prompt_messages(item: Any) -> list[PromptMessage]:
+def _prompt_messages(item: object) -> list[PromptMessage]:
     # Lossy by design: the verbatim prompt stays on the setup task step. A
     # PromptMessage holds one content block, so a multi-block turn becomes one
     # message per block.
     if isinstance(item, PromptMessage):
         return [item]
-    if not isinstance(item, dict):
-        item = {"content": str(item)}
-    raw_role = item.get("role")
+    message = cast("dict[str, object]", item) if isinstance(item, dict) else {"content": str(item)}
+    raw_role = message.get("role")
     role: Literal["user", "assistant"] = "assistant" if raw_role == "assistant" else "user"
-    content = item.get("content")
+    content = message.get("content")
     if isinstance(content, str):
         return [
             PromptMessage(
@@ -131,9 +132,10 @@ def _prompt_messages(item: Any) -> list[PromptMessage]:
                 content=TextContent(type="text", text=content),
             )
         ]
-    blocks = content if isinstance(content, list) else [content]
+    blocks = cast("list[object]", content) if isinstance(content, list) else [content]
     return [
-        PromptMessage.model_validate({**item, "role": role, "content": block}) for block in blocks
+        PromptMessage.model_validate({**message, "role": role, "content": block})
+        for block in blocks
     ]
 
 
@@ -141,10 +143,10 @@ def _episode_bindings(started: dict[str, Any]) -> dict[str, dict[str, Any]]:
     raw = started.get("bindings")
     if raw is None:
         return {}
-    if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
-        raise TypeError(
-            f"task start frame 'bindings' must map capability name -> object, got {raw!r}"
-        )
+    if not isinstance(raw, dict) or not all(
+        isinstance(v, dict) for v in cast("dict[str, object]", raw).values()
+    ):
+        raise TypeError("task start frame 'bindings' must map capability name -> object")
     return cast("dict[str, dict[str, Any]]", raw)
 
 
@@ -200,6 +202,41 @@ def export_step(trace_id: str, step: Step[Any]) -> None:
     )
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class RunCheckpoint:
+    """A host-owned trace prefix captured while its guest session was parked."""
+
+    session_id: str
+    _task_id: str
+    _args: dict[str, Any]
+    _prompt: str | list[Any] | None
+    _bindings: dict[str, dict[str, Any]]
+    _trace: Trace
+    _runtime_config: RuntimeConfig | None
+    _best_effort_grade: bool
+
+    def fork(self, client: HudClient, *, trace_id: str) -> Run:
+        """Continue this prefix under a new trace through a restored guest client."""
+        if client.manifest is None or client.manifest.session_id != self.session_id:
+            raise ValueError("forking a run requires the captured guest session")
+        if not trace_id or trace_id == self._trace.trace_id:
+            raise ValueError("a fork requires a distinct child trace ID")
+        child = Run(
+            client,
+            self._task_id,
+            copy.deepcopy(self._args),
+            connections=client.connections,
+            runtime_config=copy.deepcopy(self._runtime_config),
+            best_effort_grade=self._best_effort_grade,
+        )
+        child.trace = self._trace.model_copy(
+            deep=True, update={"trace_id": trace_id, "runtime": None}
+        )
+        child.prompt = copy.deepcopy(self._prompt)
+        child.bindings = copy.deepcopy(self._bindings)
+        return child
+
+
 class Run:
     """The live handle an agent drives for one task; its ``trace`` is graded on exit."""
 
@@ -214,6 +251,7 @@ class Run:
         connections: Sequence[Connection] = (),
     ) -> None:
         self._client = client
+        self._session_id = client.manifest.session_id if client and client.manifest else None
         self._task_id = task_id
         self._args = args
         self._best_effort_grade = best_effort_grade
@@ -234,6 +272,42 @@ class Run:
     @property
     def task_id(self) -> str:
         return self._task_id
+
+    def reattach(self, client: HudClient) -> None:
+        """Continue this run through a connected copy of its guest session."""
+        restored = client.manifest
+        if restored is None or restored.session_id != self._session_id:
+            raise ValueError("reattaching a run requires the original guest session")
+        if self.trace.status is not None:
+            raise ValueError("a terminal run cannot be reattached")
+        self._client = client
+        self.connections = {connection.name: connection for connection in client.connections}
+
+    @property
+    def checkpoint_ready(self) -> bool:
+        """Whether this run has completed setup and still owns its original guest session."""
+        manifest = self._client.manifest if self._client is not None else None
+        return (
+            manifest is not None
+            and manifest.session_id == self._session_id
+            and self.trace.status is None
+            and any(step.task_call and step.task_call.phase == "setup" for step in self.trace.steps)
+        )
+
+    def checkpoint(self) -> RunCheckpoint:
+        """Capture the logical run prefix independently of its live attachment."""
+        if self._session_id is None or not self.checkpoint_ready:
+            raise ValueError("capturing a run requires an active task in its original session")
+        return RunCheckpoint(
+            self._session_id,
+            self.task_id,
+            copy.deepcopy(self._args),
+            copy.deepcopy(self.prompt),
+            copy.deepcopy(self.bindings),
+            self.trace.model_copy(deep=True),
+            copy.deepcopy(self.runtime_config),
+            self._best_effort_grade,
+        )
 
     @property
     def prompt_messages(self) -> list[PromptMessage]:
@@ -305,7 +379,9 @@ class Run:
                 raise
             detail = "".join(traceback.format_exception_only(grade_exc)).strip()
             logger.warning("best-effort grade failed: %s", detail)
-            self.trace.grade = Grade(content=detail, is_error=True, answer=self.trace.content)
+            self.trace.grade = Grade.model_validate(
+                {"content": detail, "isError": True, "answer": self.trace.content}
+            )
             self.trace.status = "error"
             self.record(Step(source="system", error=f"[grading] {detail}"))
             return False
@@ -382,7 +458,7 @@ async def _verify(
         )
     )
 
-    answer = {"answer": actor_result}
+    answer: dict[str, Any] = {"answer": actor_result}
     started_at = now_iso()
     evaluation = await client.grade(answer)
     grade = run.trace.grade = parse_grade(evaluation)

@@ -26,6 +26,15 @@ client for manual driving; after the block, `run.trace` holds the graded trace.
 | `run.prompt_text` | `str` | The prompt flattened to plain text, for string-only backends. |
 | `run.trace` | `Trace` | The trajectory the agent fills. **The answer is `run.trace.content`.** |
 
+After task setup, `run.checkpoint_ready` lets a runtime check whether the run can
+supply a prefix. For runtimes that checkpoint a live guest, `run.checkpoint()` captures a copy of the
+host-side task and trace prefix after setup. Keep it with the matching guest checkpoint.
+After the runtime restores the session and binds its current connections with a single
+`hello`, call `run.reattach(client)` to continue the same trace. To continue a separate
+copy of that guest, call `prefix.fork(client, trace_id=child_id)`. The returned run has
+already completed setup. New steps belong to the child and its inference connection
+comes from the restored client. The rollout owner grades each trace at its logical end.
+
 ## `Grade`
 
 A task's verdict on one evaluation. A task yields one as its grade (`combine` builds it from

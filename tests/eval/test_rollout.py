@@ -10,12 +10,15 @@ from typing import TYPE_CHECKING, Any
 import mcp.types as mcp_types
 import pytest
 
-from hud import Environment, Task
+from hud import Environment, Run, Task
 from hud.agents import Agent
 from hud.agents.types import AgentConfig
 from hud.capabilities import Connection
+from hud.clients.client import HudClient, connect
+from hud.clients.dial import dialer
 from hud.eval.run import rollout
 from hud.runtime import LocalRuntime, Runtime
+from hud.types import Step
 from tests.conftest import eventually
 from tests.fixtures.agents import ScriptedAgent
 from tests.fixtures.environments import checked
@@ -24,7 +27,58 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from pathlib import Path
 
-    from hud import Run
+
+async def test_guest_session_resume_keeps_the_task_and_forks_its_recorded_prefix() -> None:
+    env = Environment("checkpoint")
+    calls: list[str] = []
+
+    @env.template()
+    async def score() -> AsyncGenerator[str | float, str]:
+        calls.append("setup")
+        answer = yield "prefix"
+        calls.append(answer)
+        yield float(answer == "parent")
+
+    task = score()
+    async with LocalRuntime(env)(task) as endpoint:
+        async with connect(endpoint) as original:
+            run = Run(original, task.id, task.args)
+            assert not run.checkpoint_ready
+            with pytest.raises(ValueError, match="active task"):
+                run.checkpoint()
+            await run.__aenter__()
+            assert run.checkpoint_ready
+            prefix = run.checkpoint()
+            run.record(Step(source="agent", extra={"branch": "parent"}))
+
+        async with connect(endpoint) as unrelated:
+            with pytest.raises(ValueError, match="original guest session"):
+                run.reattach(unrelated)
+            with pytest.raises(ValueError, match="captured guest session"):
+                prefix.fork(unrelated, trace_id="child")
+
+        dial = dialer(endpoint.url, endpoint.params)
+        reader, writer = await dial()
+        restored = HudClient(reader, writer, dial=dial)
+        try:
+            await restored.hello(prefix.session_id, connections=())
+            run.reattach(restored)
+            left = prefix.fork(restored, trace_id="left")
+            right = prefix.fork(restored, trace_id="right")
+            left.trace.steps[0].extra["branch"] = "left"
+            assert [step.source for step in right.trace.steps] == ["task", "user"]
+            assert "branch" not in right.trace.steps[0].extra
+            assert run.trace.steps[-1].extra == {"branch": "parent"}
+            assert right.trace.trace_id == "right"
+            run.trace.content = "parent"
+            await run.__aexit__(None, None, None)
+            assert run.trace.reward == 1.0
+            assert not run.checkpoint_ready
+            assert calls == ["setup", "parent"]
+            with pytest.raises(ValueError, match="terminal"):
+                run.reattach(restored)
+        finally:
+            await restored.close()
 
 
 @pytest.mark.parametrize(
@@ -93,11 +147,13 @@ async def test_the_agent_is_handed_the_prompt_as_turns_and_as_text(
         yield prompt
         yield 1.0
 
-    handed = []
+    handed: list[tuple[list[tuple[str, str | None]], str]] = []
 
     class Reader(Agent):
         async def __call__(self, run: Run) -> None:
-            roles = [(m.role, getattr(m.content, "text", None)) for m in run.prompt_messages]
+            roles: list[tuple[str, str | None]] = [
+                (m.role, getattr(m.content, "text", None)) for m in run.prompt_messages
+            ]
             handed.append((roles, run.prompt_text))
 
     await ask().run(Reader())
@@ -122,7 +178,7 @@ async def test_the_agent_holds_its_connections_only_while_it_runs(tmp_path: Path
         url="https://search.example/v1",
         headers={"Authorization": "Bearer secret"},
     )
-    held = []
+    held: list[list[str]] = []
     runs: list[Run] = []
 
     class Reader(Agent):
@@ -278,7 +334,7 @@ async def test_a_grader_that_raises_leaves_the_run_ungraded() -> None:
 async def test_the_rollout_timeout_ends_the_run_naming_its_phase_and_stops_the_env(
     template: str, phase: str
 ) -> None:
-    events = []
+    events: list[str] = []
     env = Environment("slow")
 
     @env.shutdown
@@ -324,7 +380,7 @@ async def test_the_rollout_timeout_ends_the_run_naming_its_phase_and_stops_the_e
 
 
 async def test_a_rollout_cancelled_on_an_env_served_elsewhere_closes_its_task_there() -> None:
-    events = []
+    events: list[str] = []
     env = Environment("served")
 
     @env.template()
@@ -354,7 +410,7 @@ async def test_a_rollout_cancelled_on_an_env_served_elsewhere_closes_its_task_th
 async def test_a_rollout_timed_out_on_an_env_served_elsewhere_closes_its_task_there(
     template: str, placed: bool
 ) -> None:
-    events = []
+    events: list[str] = []
     env = Environment("served")
 
     @env.template()
@@ -404,7 +460,7 @@ async def test_the_rollout_timeout_ends_a_run_still_being_provisioned() -> None:
 
 async def test_a_rollout_timeout_in_teardown_keeps_the_grade_and_lets_teardown_finish() -> None:
     release = asyncio.Event()
-    events = []
+    events: list[str] = []
 
     @asynccontextmanager
     async def slow_to_stop(task: Task) -> AsyncGenerator[Runtime]:

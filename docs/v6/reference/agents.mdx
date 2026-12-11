@@ -90,6 +90,36 @@ The SDK also ships HUD's older [provider agents](#provider-agents), which are de
   than rerouted. Only an unsandboxed workspace (its `ssh` capability declares `isolation="none"`, as
   one without `bwrap` does) gives the CLI its key directly.
 
+### Continuing a Codex thread between user turns
+
+A rollout driver can keep a task open while it restarts the Codex process inside a guarded
+Linux workspace. This mode uses a process-bound `inference` connection and the native Codex
+app-server. It requires the experimental terminal-cleanup method supported in Codex 0.171.0.
+
+```python
+agent = CodexCLIAgent()
+thread = await agent.open_thread(run)
+try:
+    checkpoint = await thread.turn(first_input)
+    await thread.quiesce()
+finally:
+    await thread.aclose()
+```
+
+After the runtime restores the same guest session and provides its authorized client, call
+`run.reattach(client)` and `await agent.open_thread(run, checkpoint=checkpoint)`. The SDK
+checks the host trace position and the last completed turn in the workspace's private Codex
+home before accepting another input. Call `turn(second_input)` on that thread, then close it.
+The rollout owner grades the logical run once.
+
+A user turn may include multiple inference requests and tool calls. A checkpoint becomes
+available after the turn finishes successfully. Quiescing ends Codex-owned interactive
+terminals. An explicit RPC rejection, a failed turn and an interrupted turn are distinct
+errors. `CodexOutcomeUnknown` means the caller could not establish the outcome. Replaying
+an input can repeat its tool effects. If the cleanup acknowledgement is lost but the SDK
+independently verified an empty terminal list and clean exit, `CodexCleanExitUnacknowledged`
+permits reopening the original thread. Snapshot capture still requires an acknowledged cleanup.
+
 ### Moving from `openai_compatible` to `pi`
 
 `PiAgent` replaces `OpenAIChatAgent`. The endpoint moves from the config to the environment, and the

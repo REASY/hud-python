@@ -34,6 +34,7 @@ import pytest
 from dotenv import dotenv_values
 from pydantic import AliasChoices
 
+from hud.environment.workspace import usable_bwrap
 from hud.settings import Settings, settings
 from hud.telemetry import flush
 from tests.fixtures.models import Models
@@ -485,7 +486,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     available: dict[str, bool] = {}
     for item in items:
         for mark, (check, reason) in checks.items():
-            if mark not in item.keywords:
+            marker = item.get_closest_marker(mark)
+            if marker is None:
+                continue
+            if mark == "sandbox" and marker.kwargs.get("rootless"):
+                if usable_bwrap() is None:
+                    item.add_marker(pytest.mark.skip(reason="needs a working bubblewrap workspace"))
                 continue
             if mark not in available:
                 available[mark] = check()
