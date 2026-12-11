@@ -62,7 +62,7 @@ A control session speaks JSON-RPC 2.0 for the connection's lifetime:
 
 | Method | Result |
 | --- | --- |
-| `hello` | Session id, environment name/version, and capability `bindings`. An optional `session_id` resumes a parked session. |
+| `hello` | Session id, environment name/version, and capability `bindings`. An optional `session_id` resumes a parked session. Pass `connections` to `HudClient.hello` to bind process connections in the same request. |
 | `tasks.list` | Registered task metadata for introspection and validation. |
 | `tasks.start` | The selected task's first yield, normalized to a prompt frame. |
 | `tasks.grade` | The selected task's evaluation, including numeric `score`. |

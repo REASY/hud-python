@@ -12,7 +12,9 @@ from urllib.parse import urlsplit
 import pytest
 
 from hud.capabilities import Capability, CapabilityClient
+from hud.capabilities.connection import Connection
 from hud.clients import connect, register_client
+from hud.clients.client import HudClient
 from hud.runtime import Runtime
 from tests.clients.conftest import Action, control_peer
 
@@ -41,6 +43,30 @@ class EchoClient(CapabilityClient):
 
     async def close(self) -> None:
         self.closed = True
+
+
+@pytest.mark.parametrize("binding", ["omitted", "empty", "bound"])
+async def test_resuming_binds_process_connections_in_one_hello(binding: str) -> None:
+    connection = Connection("service", "shell", "https://service.test", {"X-Grant": "test"})
+    async with control_peer([Action("answer", result=HELLO)]) as peer:
+        reader, writer = await asyncio.open_connection("127.0.0.1", peer.port)
+        client = HudClient(reader, writer)
+        try:
+            if binding == "omitted":
+                manifest = await client.hello("s-1")
+            else:
+                manifest = await client.hello(
+                    "s-1", connections=[connection] if binding == "bound" else []
+                )
+            assert manifest.session_id == "s-1"
+            assert client.connections == ((connection,) if binding == "bound" else ())
+        finally:
+            await client.close()
+        [frame] = peer.frames
+        expected: dict[str, object] = {"session_id": "s-1"}
+        if binding != "omitted":
+            expected["connections"] = [connection.to_wire()] if binding == "bound" else []
+        assert frame.message == {"jsonrpc": "2.0", "id": 1, "method": "hello", "params": expected}
 
 
 @pytest.mark.parametrize("immediately", [True, False], ids=["on-accept", "during-hello"])

@@ -155,19 +155,24 @@ class HudClient:
             tunnel.cancel()
         self._writer.close()
 
-    async def hello(self, session_id: str | None = None) -> Manifest:
+    async def hello(
+        self, session_id: str | None = None, *, connections: Sequence[Connection] | None = None
+    ) -> Manifest:
         """Send ``hello``; cache and return the parsed ``Manifest``.
 
         ``session_id`` resumes that parked session, with its suspended task, instead
-        of minting a fresh one.
+        of minting a fresh one. Supply connections to bind them in that same request.
         """
         params: dict[str, Any] = {}
         if session_id is not None:
             params["session_id"] = session_id
+        bound = tuple(connections) if connections is not None else ()
+        if connections is not None:
+            params["connections"] = [connection.to_wire() for connection in bound]
         result = await self._call("hello", params)
-        self.connections = ()
         bindings = [Capability.from_manifest(binding) for binding in result["bindings"]]
         self.manifest = Manifest(session_id=result["session_id"], bindings=bindings)
+        self.connections = bound
         self._routes.clear()
         if self._dial is not None:
             dial = self._dial
