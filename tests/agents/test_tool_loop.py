@@ -133,11 +133,17 @@ async def test_a_lost_workspace_ends_the_run_after_three_consecutive_failures(
             relays.append(workspace)
             task.env.add_capability(replace(shell, url=f"ssh://127.0.0.1:{workspace.port}"))
 
+        loop = asyncio.get_running_loop()
+
+        def disconnect() -> None:
+            (workspace,) = relays
+            workspace.refuse(sys.maxsize)
+            workspace.sever()
+
         def answer(request: ModelRequest) -> Turn:
             if request.turn == 1:
-                (workspace,) = relays
-                workspace.refuse(sys.maxsize)
-                workspace.sever()
+                # The model server answers on its own thread.
+                loop.call_soon_threadsafe(disconnect)
             return turns[request.turn] if request.turn < len(turns) else Turn(text="done")
 
         models.respond(answer)
