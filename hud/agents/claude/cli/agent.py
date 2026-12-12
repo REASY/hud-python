@@ -24,8 +24,10 @@ from hud.agents.types import ClaudeCLIConfig
 from hud.telemetry.context import get_trace_headers
 from hud.utils.time import now_iso
 
+from ._process import verification_deadline
 from .checkpoint import ClaudeConversation
 from .events import ClaudeEvents
+from .protocol import ClaudeTurnError
 
 if TYPE_CHECKING:
     from hud.capabilities.ssh import SSHClient
@@ -64,9 +66,13 @@ class ClaudeCLIAgent(CLIAgent[ClaudeCLIConfig]):
         checkpoint: ClaudeContinuation | None = None,
     ) -> ClaudeConversation:
         """Attach to a guarded workspace without launching Claude or running inference."""
-        return await ClaudeConversation.open(
-            run, self.config, profile, checkpoint, _MANAGED_CLAUDE_PATHS
-        )
+        try:
+            async with verification_deadline(self.config.timeout_seconds):
+                return await ClaudeConversation.open(
+                    run, self.config, profile, checkpoint, _MANAGED_CLAUDE_PATHS
+                )
+        except TimeoutError as exc:
+            raise ClaudeTurnError("Claude attachment deadline expired") from exc
 
     async def __call__(self, run: Run) -> None:
         endpoint = model_endpoint(run, self.provider, gateway=self.config.gateway)

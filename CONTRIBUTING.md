@@ -67,7 +67,9 @@ HUD_TEST_CODEX_BIN=/path/to/codex/bin/codex \
 
 The Claude checkpoint scenarios mount the packaged Linux x64 glibc Claude Code
 2.1.330 executable read-only in a guarded workspace. The suite checks its SHA-256
-and drives a local recording Messages origin.
+and drives a local recording Messages origin. The sandbox CI job downloads
+and verifies this binary before mounting it. To run the same scenarios locally,
+provide the path to the matching executable.
 
 ```bash
 HUD_TEST_CLAUDE_BIN=/path/to/claude uv run pytest -m "e2e and sandbox" tests/agents/test_claude_checkpoint.py

@@ -119,6 +119,14 @@ def parse_object(line: bytes) -> dict[str, Any]:
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class ResponseBatch:
+    """Half-open frame range reserved for a model response's tool results."""
+
+    first_result: int
+    end: int
+
+
 class TurnStream:
     """Stage trace steps until the exit receipt and persisted graph agree."""
 
@@ -154,6 +162,7 @@ class TurnStream:
         self.call_ids: set[str] = set()
         self.responses: list[ClaudeResponse] = []
         self.frames: list[dict[str, Any]] = []
+        self.batches: list[ResponseBatch] = []
         self.frame_bytes = 0
         self.steps: list[Step] = []
         self.tokens = dict.fromkeys(_COUNTERS, 0)
@@ -260,6 +269,13 @@ class TurnStream:
                     and len(self.message["content"]) == self.block_count,
                     "assistant block",
                 )
+                if block["type"] == "redacted_thinking":
+                    require(
+                        isinstance(block.get("data"), str)
+                        and bool(block["data"])
+                        and block["data"] == self.active_block["data"],
+                        "redacted thinking",
+                    )
                 if block["type"] == "tool_use":
                     require(
                         block["name"] in self.tools
@@ -335,12 +351,17 @@ class TurnStream:
             if kind == "content_block_start":
                 require(
                     self.active_block is None
-                    and event["content_block"]["type"] in ("thinking", "text", "tool_use"),
+                    and event["content_block"]["type"]
+                    in ("thinking", "redacted_thinking", "text", "tool_use"),
                     "block start",
                 )
                 self.active_block = event["content_block"]
             elif kind == "content_block_delta":
-                require(self.active_block is not None, "block delta")
+                require(
+                    self.active_block is not None
+                    and self.active_block["type"] != "redacted_thinking",
+                    "block delta",
+                )
             else:
                 require(
                     kind == "content_block_stop"
@@ -376,6 +397,7 @@ class TurnStream:
         )
         self.call_ids.update(ids)
         self.pending = {call.id: (call, step.ended_at) for call in step.tool_calls}
+        self.batches.append(ResponseBatch(len(self.frames), len(self.frames) + len(ids)))
         self.responses.append(ClaudeResponse(self.message["id"], self.stop_reason, ids))
         for key in _COUNTERS:
             count = self.message["usage"].get(key, 0)

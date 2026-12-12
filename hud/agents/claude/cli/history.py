@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import shlex
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from hud.agents.claude.cli._process import exchange, verification_deadline
 from hud.agents.claude.cli.protocol import HISTORY_LIMIT, parse_object, require
-from hud.agents.cli import PROCESS_CLOSE_TIMEOUT_S
 
 if TYPE_CHECKING:
     from hud.agents.claude.cli.protocol import ClaudeContinuation, TurnStream
@@ -19,7 +18,7 @@ if TYPE_CHECKING:
 FRAME_LIMIT = 16 * 1024 * 1024
 
 # The workspace owns the filesystem. Never follow a path supplied by its transcript.
-_READ = """
+_READ = r"""
 import os
 import stat
 import sys
@@ -80,8 +79,9 @@ def same():
     check(identity(before) == identity(os.stat(name, dir_fd=project, follow_symlinks=False)))
 
 
+check("\n" not in component and "\r" not in component)
 out = sys.stdout.buffer
-out.write(component.encode() + b"\\n")
+out.write(component.encode() + b"\n")
 while chunk := os.read(fd, 65536):
     out.write(chunk)
 same()
@@ -108,21 +108,17 @@ async def read_history(
             str(HISTORY_LIMIT),
         ]
     )
-    process = await ssh.create_process(cmd)
-    process.stdin.write_eof()
     data = bytearray()
-    try:
-        while chunk := await process.stdout.read(65536):
-            data.extend(chunk)
-            require(len(data) <= HISTORY_LIMIT + 256, "history size")
-        async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
-            await process.wait_closed()
+    async with verification_deadline():
+        process = await ssh.create_process(cmd)
+
+        async def read() -> None:
+            while chunk := await process.stdout.read(65536):
+                data.extend(chunk)
+                require(len(data) <= HISTORY_LIMIT + 256, "history size")
+
+        await exchange(process, read())
         require(process.exit_status == 0, "private history file")
-    finally:
-        if not process.is_closing():
-            process.close()
-            async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
-                await process.wait_closed()
     end = data.find(b"\n")
     require(0 < end <= 255, "transcript directory")
     project = data[:end].decode()
@@ -144,6 +140,15 @@ async def read_history(
     return project, len(raw), hashlib.sha256(raw).hexdigest()
 
 
+def _prompt_preview(text: str) -> str:
+    # Claude flattens newlines and clips this display field at 200 JavaScript code units.
+    preview = text.strip().replace("\n", " ")
+    units = preview[:201].encode("utf-16-le")
+    if len(units) > 400:
+        return units[:400].decode("utf-16-le", errors="surrogatepass") + "…"
+    return preview
+
+
 def _verify(
     raw: bytearray, length: int, previous: ClaudeContinuation | None, turn: TurnStream
 ) -> None:
@@ -153,9 +158,18 @@ def _verify(
     trailer = []
     calls: dict[str, str] = {}
     index = 0
+    exhausted = turn.result is not None and turn.result["subtype"] == "error_max_turns"
     limit = False
+    preview = _prompt_preview(turn.text)
     pending_index = False
+    batches = {
+        position: (batch, turn.batches[i + 1] if i + 1 < len(turn.batches) else None)
+        for i, batch in enumerate(turn.batches)
+        if batch.end - batch.first_result > 1
+        for position in range(batch.first_result, batch.end + 1)
+    }
     indexed_until = 0
+    deferred_limit: str | None = None
     indexed_leaf: str | None = None
     pos = 0
     while pos < len(raw):
@@ -190,26 +204,28 @@ def _verify(
             continue
         # The writer flushes its prompt index independently of queued conversation
         # records. Validate it against the observed batch without changing parentage.
-        if kind == "last-prompt" and index < len(turn.frames):
-            start = index
-            while start > 1 and turn.frames[start - 1]["type"] == "user":
-                start -= 1
-            next_response = index + len(calls)
+        if kind == "last-prompt":
             require(
-                not trailer
-                and next_response > indexed_until
-                and next_response - start > 1
-                and next_response < len(turn.frames)
-                and turn.frames[next_response]["type"] == "assistant"
-                and row["lastPrompt"] == turn.text
-                and any(
-                    frame["uuid"] == row["leafUuid"]
-                    for frame in turn.frames[max(start, index - 1) : next_response + 1]
-                ),
-                "parallel result index",
+                row.get("lastPrompt") == preview
+                or ("lastPrompt" not in row and preview.startswith("<")),
+                "prompt preview",
             )
-            indexed_until = next_response
+        if kind == "last-prompt" and (index < len(turn.frames) or (exhausted and not limit)):
+            require(not trailer and index in batches, "parallel prompt index")
+            batch, following = batches[index]
+            require(batch.end > indexed_until, "duplicate parallel index")
+            stop = following.first_result if following else batch.end
             indexed_leaf = row["leafUuid"]
+            if indexed_leaf != leaf and not any(
+                frame["uuid"] == indexed_leaf for frame in turn.frames[index:stop]
+            ):
+                require(
+                    following is None and exhausted and isinstance(indexed_leaf, str),
+                    "parallel result index",
+                )
+                # The terminal attachment is only present on disk, never in stdout.
+                deferred_limit = indexed_leaf
+            indexed_until = batch.end
             pending_index = True
             continue
         if kind == "cost-state" and not trailer:
@@ -220,9 +236,7 @@ def _verify(
             trailer.extend(["last-prompt", "atis-latch"])
         if kind == "last-prompt" or trailer:
             if kind == "last-prompt":
-                require(
-                    row["leafUuid"] == leaf and isinstance(row["lastPrompt"], str), "final leaf"
-                )
+                require(row["leafUuid"] == leaf, "final leaf")
             elif kind == "mode":
                 require(row["mode"] == "normal", "mode")
             elif kind == "cost-state":
@@ -259,6 +273,7 @@ def _verify(
                     and not calls
                     and turn.result is not None
                     and turn.result["subtype"] == "error_max_turns"
+                    and (deferred_limit is None or deferred_limit == uid)
                     and attachment["maxTurns"] == turn.remaining
                     and attachment["turnCount"] == turn.result["num_turns"],
                     "limit attachment",

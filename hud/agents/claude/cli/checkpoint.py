@@ -6,9 +6,11 @@ import asyncio
 import hashlib
 import json
 import shlex
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 from uuid import UUID, uuid4
 
+from hud.agents.claude.cli._process import exchange, verification_deadline
 from hud.agents.claude.cli.history import FRAME_LIMIT, read_history
 from hud.agents.claude.cli.protocol import (
     ClaudeCompleted,
@@ -31,6 +33,24 @@ if TYPE_CHECKING:
 _BUILTINS = ("Bash", "Edit", "Read")
 
 
+@dataclass(frozen=True, slots=True)
+class _GuestEnvironment:
+    home: str
+    path: str
+    shell: str
+
+    @classmethod
+    def parse(cls, raw: bytes) -> _GuestEnvironment:
+        values = raw.decode().split("\0")
+        require(
+            len(values) == 3 and all(v and "\n" not in v and "\r" not in v for v in values),
+            "provision guest HOME, PATH and SHELL",
+        )
+        home, path, shell = values
+        require(home.startswith("/") and shell.startswith("/"), "absolute guest HOME and SHELL")
+        return cls(home, path, shell)
+
+
 def _tools(config: ClaudeCLIConfig) -> tuple[str, ...]:
     default = ClaudeCLIConfig().allowed_tools
     if (
@@ -46,13 +66,6 @@ def _tools(config: ClaudeCLIConfig) -> tuple[str, ...]:
     ) or not set(config.disallowed_tools).issubset(_BUILTINS):
         raise ClaudeTurnError("Select whole tool names from Bash, Edit and Read", "rejected")
     return tuple(tool for tool in _BUILTINS if tool not in config.disallowed_tools)
-
-
-async def _stderr(process: asyncssh.SSHClientProcess[bytes]) -> int:
-    total = 0
-    while part := await process.stderr.read(65536):
-        total += len(part)
-    return total
 
 
 async def _stdout(
@@ -92,7 +105,7 @@ class ClaudeConversation:
         self.executable = executable
         self.cwd = cwd
         self.tools = _tools(config)
-        self.settings = hashlib.sha256(config.model_dump_json().encode()).hexdigest()
+        self.environment: _GuestEnvironment | None = None
         self.checkpoint = checkpoint
         self._busy = False
         self._closed = False
@@ -150,11 +163,18 @@ class ClaudeConversation:
 
     async def verify(self) -> None:
         """Read the accepted prefix without starting an inference process."""
+        try:
+            async with verification_deadline(self.config.timeout_seconds):
+                await self._verify()
+        except TimeoutError as exc:
+            raise ClaudeTurnError("Claude verification deadline expired") from exc
+        except ClaudeTurnError:
+            raise
+        except Exception as exc:
+            raise ClaudeTurnError("Unable to verify Claude attachment") from exc
+
+    async def _verify(self) -> None:
         cp = self.checkpoint
-        require(
-            hashlib.sha256(self.config.model_dump_json().encode()).hexdigest() == self.settings,
-            "changed Claude configuration",
-        )
         path = shlex.quote(self.executable)
         command = (
             f'set -eu; cd -- {shlex.quote(self.cwd)}; test "$(pwd -P)" = {shlex.quote(self.cwd)}; '
@@ -162,10 +182,22 @@ class ClaudeConversation:
             f"sys.exit(not os.statvfs(sys.argv[1]).f_flag & os.ST_RDONLY)' {path}; "
             f'test -x {path}; test ! -L {path}; test "$(readlink -f {path})" = {path}; '
             f'test "$(head -c 4 {path})" = "$(printf \'\\177ELF\')"; '
-            f"printf '%s  %s\\n' {self.profile.sha256} {path} | sha256sum -c - >/dev/null"
+            f"printf '%s  %s\\n' {self.profile.sha256} {path} | sha256sum -c - >/dev/null; "
+            # When HOME is unset, the guest shell resolves ~ from its account database.
+            'if [ -z "${HOME+x}" ]; then HOME=~; fi; '
+            'test -x "$SHELL"; '
+            'printf "%s\\0%s\\0%s" "$HOME" "$PATH" "$SHELL"'
         )
         result = await self.ssh.run(command, check=False, encoding=None)
-        require(result.returncode == 0, "executable digest or working directory")
+        require(result.returncode == 0, "executable digest, working directory or guest shell")
+        env = _GuestEnvironment.parse(cast("bytes", result.stdout))
+        settings = hashlib.sha256(
+            json.dumps([self.config.model_dump_json(), env.home, env.path, env.shell]).encode()
+        ).hexdigest()
+        if self.environment is None:
+            self.environment = env
+            self.settings = settings
+        require(settings == self.settings, "changed Claude configuration or guest environment")
         if cp:
             require(
                 cp.profile == self.profile
@@ -177,10 +209,12 @@ class ClaudeConversation:
 
     def _command(self, home: str, session: UUID, steps: int | None) -> str:
         connection = self.run.connections["inference"]
+        env = self.environment
+        assert env is not None
         args = [
-            "HOME=" + home,
-            "SHELL=/bin/sh",
-            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "HOME=" + env.home,
+            "SHELL=" + env.shell,
+            "PATH=" + env.path,
             "ANTHROPIC_BASE_URL=" + connection.client_url,
             "ANTHROPIC_API_KEY=hud-process-bound",
             "ANTHROPIC_MODEL=" + self.config.model,
@@ -308,31 +342,10 @@ class ClaudeConversation:
             )
         except Exception as exc:
             raise ClaudeTurnError("Unable to establish the guarded Claude process") from exc
-        stderr = asyncio.create_task(_stderr(process))
-        timeout = asyncio.timeout(None)
-        stdout = asyncio.create_task(_stdout(process, stream, timeout))
         try:
-            async with timeout:
-                process.stdin.write(frame)
-                await process.stdin.drain()
-                process.stdin.write_eof()
-                await asyncio.gather(stdout, stderr)
-                async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
-                    await process.wait_closed()
+            async with asyncio.timeout(None) as shutdown:
+                stderr_bytes = await exchange(process, _stdout(process, stream, shutdown), frame)
         except BaseException as exc:
-            process.close()
-            stdout.cancel()
-            stderr.cancel()
-            await asyncio.gather(stdout, stderr, return_exceptions=True)
-            try:
-                async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
-                    await process.wait_closed()
-            except Exception as cleanup:
-                if isinstance(exc, Exception):
-                    raise ClaudeTurnError(
-                        "Claude channel cleanup uncertain", "unknown"
-                    ) from ExceptionGroup("Claude process and cleanup failures", [exc, cleanup])
-                exc.add_note(f"Claude channel cleanup failed: {type(cleanup).__name__}")
             if isinstance(exc, ClaudeTurnError) or not isinstance(exc, Exception):
                 raise
             raise ClaudeTurnError(
@@ -341,7 +354,7 @@ class ClaudeConversation:
         status = process.exit_status
         if stream.result is None:
             raise ClaudeTurnError(
-                f"Missing Claude result (exit={status}, stderr bytes={stderr.result()}, "
+                f"Missing Claude result (exit={status}, stderr bytes={stderr_bytes}, "
                 f"initialized={stream.initialized})",
                 "unknown",
             )
@@ -375,7 +388,7 @@ class ClaudeConversation:
             self._closed = True
         responses = tuple(stream.responses)
         if status == 1:
-            return ClaudeExhausted(input_uuid, position, responses, result, status, stderr.result())
+            return ClaudeExhausted(input_uuid, position, responses, result, status, stderr_bytes)
         self.checkpoint = ClaudeContinuation(
             session_id=session,
             input_uuid=input_uuid,
@@ -391,5 +404,5 @@ class ClaudeConversation:
             total_cost_usd=result["total_cost_usd"],
         )
         return ClaudeCompleted(
-            input_uuid, position, responses, result, status, stderr.result(), self.checkpoint
+            input_uuid, position, responses, result, status, stderr_bytes, self.checkpoint
         )

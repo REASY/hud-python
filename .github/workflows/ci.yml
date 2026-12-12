@@ -107,6 +107,14 @@ jobs:
           mkdir codex
           tar -xzf codex.tar.gz -C codex bin/codex
 
+      - name: Verify the native Claude Code binary
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --output claude \
+            https://downloads.claude.ai/claude-code-releases/2.1.330/linux-x64/claude
+          echo "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb  claude" | sha256sum -c -
+          chmod +x claude
+
       - name: Run sandbox scenarios in a container
         run: >-
           docker run --rm
@@ -114,6 +122,8 @@ jobs:
           --security-opt systempaths=unconfined
           --security-opt apparmor=unconfined
           --volume "$PWD:/src" --workdir /src
+          --volume "$RUNNER_TEMP/claude:/opt/claude:ro"
+          --env HUD_TEST_CLAUDE_BIN=/opt/claude
           --volume "$RUNNER_TEMP/codex:/opt/codex:ro"
           --env HUD_TEST_CODEX_BIN=/opt/codex/bin/codex
           --env UV_PROJECT_ENVIRONMENT=/opt/venv

@@ -61,7 +61,13 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None) -> Reply:
         },
     )
     for i, b in enumerate(blocks):
-        if b is None:
+        if b == "redacted_thinking":
+            emit(
+                "content_block_start",
+                index=i,
+                content_block={"type": "redacted_thinking", "data": "c2FtcGxl"},
+            )
+        elif b is None:
             emit("content_block_start", index=i, content_block={"type": "thinking", "thinking": ""})
             emit(
                 "content_block_delta",
@@ -119,6 +125,11 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None) -> Reply:
         "no_tools",
         "batch32",
         "batch33",
+        "multiblock",
+        "batch_limit",
+        "environment",
+        "redacted",
+        "tagged",
         "edit",
     ],
 )
@@ -133,10 +144,26 @@ async def test_guarded_claude_conversation(
     a, b = workspace / "a", workspace / "b"
     a.write_text("alpha")
     b.write_text("beta")
-    count = {"batch32": 32, "batch33": 33}.get(scenario, 2)
+    count = {"batch32": 32, "multiblock": 32, "batch_limit": 32, "batch33": 33}.get(scenario, 2)
     initial = _reply(None, "Reading", a, *([b] * (count - 1)))
     config = ClaudeCLIConfig(model=_MODEL)
-    if scenario == "no_tools":
+    env: dict[str, str] = {}
+    if scenario == "tagged":
+        initial = _reply("ready")
+    elif scenario == "environment":
+        probe = workspace / "bin" / "hudprobe"
+        probe.parent.mkdir()
+        probe.write_text('#!/bin/sh\nprintf "%s" "$HOME" > probe-home\n')
+        probe.chmod(0o755)
+        env = {
+            "HOME": str(workspace),
+            "SHELL": "/bin/bash",
+            "PATH": f"{probe.parent}:/usr/local/bin:/usr/bin:/bin",
+        }
+        initial = _reply(("Bash", {"command": 'hudprobe && echo "$SHELL"'}))
+    elif scenario == "redacted":
+        initial = _reply("redacted_thinking", "Reading", a, b)
+    elif scenario == "no_tools":
         config = ClaudeCLIConfig(
             model=_MODEL, allowed_tools=["Read"], disallowed_tools=["Bash", "Read", "Edit"]
         )
@@ -157,12 +184,13 @@ async def test_guarded_claude_conversation(
         "POST",
         "/v1/messages",
         initial,
-        _reply("ready"),
+        _reply(None, "ready") if scenario == "multiblock" else _reply("ready"),
         _reply("Reading", b, a),
     )
     task = workspace_task(
         workspace,
         network=False,
+        env=env,
         track_files=False,
         require_isolation=True,
         mounts=(
@@ -191,6 +219,11 @@ async def test_guarded_claude_conversation(
             first = await agent.open_conversation(run, profile=_PROFILE)
             setup = len(run.trace.steps)
             uid = uuid4()
+            if scenario == "tagged":
+                tagged = await first.turn("<task>Read the file</task>", input_uuid=uid)
+                assert isinstance(tagged, ClaudeCompleted)
+                assert run.trace.content == "ready"
+                return
             if scenario == "edit":
                 edited = await first.turn(run.prompt_text, input_uuid=uid, remaining_steps=2)
                 assert isinstance(edited, ClaudeCompleted)
@@ -221,11 +254,40 @@ async def test_guarded_claude_conversation(
                 assert len(services.requests("gateway", "POST", "/v1/messages")) == 1
                 assert len(run.trace.steps) == setup
                 return
-            outcome = await first.turn(run.prompt_text, input_uuid=uid, remaining_steps=3)
+            if scenario == "batch_limit":
+                limit = await first.turn(run.prompt_text, input_uuid=uid, remaining_steps=1)
+                assert isinstance(limit, ClaudeExhausted)
+                assert limit.model_responses == 1
+                assert len(limit.responses[0].tool_use_ids) == count
+                assert run.trace.stop_reason == "max_steps"
+                assert len(run.trace.steps) == setup + count + 1
+                return
+            prompt = "  Read the files.\n" * 24 if scenario == "multiblock" else run.prompt_text
+            outcome = await first.turn(prompt, input_uuid=uid, remaining_steps=3)
             assert isinstance(outcome, ClaudeCompleted)
             assert outcome.model_responses == 2
             assert [r.stop_reason for r in outcome.responses] == ["tool_use", "end_turn"]
+            if scenario == "environment":
+                assert (workspace / "probe-home").read_text() == str(workspace)
+                assert outcome.continuation.home != str(workspace)
+                request = services.requests("gateway", "POST", "/v1/messages")[1]
+                assert request.json["messages"][-1]["content"][0]["content"] == "/bin/bash"
+                return
             assert len(outcome.responses[0].tool_use_ids) == count
+            if scenario == "multiblock":
+                assert run.trace.content == "ready"
+                assert isinstance(run.trace.steps[-1], AgentStep)
+                assert run.trace.steps[-1].reasoning == "inspect files"
+                await first.verify()
+                return
+            if scenario == "redacted":
+                request = services.requests("gateway", "POST", "/v1/messages")[1]
+                assert request.json["messages"][1]["content"][0] == {
+                    "type": "redacted_thinking",
+                    "data": "c2FtcGxl",
+                }
+                assert "c2FtcGxl" not in run.trace.model_dump_json()
+                return
             if scenario == "batch32":
                 assert len(run.trace.steps) == setup + count + 2
                 resumed_batch = await agent.open_conversation(
