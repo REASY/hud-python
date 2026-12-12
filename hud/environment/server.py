@@ -234,9 +234,11 @@ class _ControlChannel:
         return result
 
     async def stop_process(self, session_id: str) -> None:
-        process = self.processes.pop(session_id, None)
+        process = self.processes.get(session_id)
         if process is not None:
             await process.close()
+            if self.processes.get(session_id) is process:
+                del self.processes[session_id]
 
     async def start(self, session_id: str, task_id: str, args: dict[str, Any]) -> dict[str, Any]:
         await self._cancel_runner(session_id)
@@ -281,20 +283,24 @@ class _ControlChannel:
         return sid, self.runners.pop(sid)
 
     async def _cancel_runner(self, session_id: str) -> None:
-        await self.stop_process(session_id)
         runner = self.runners.pop(session_id, None)
-        if runner is None:
-            return
-        # Bind the session id so teardown hooks release that session's state.
-        token = current_session_id.set(session_id)
         try:
-            await runner.cancel()
+            await self.stop_process(session_id)
         finally:
-            current_session_id.reset(token)
+            self.processes.pop(session_id, None)
+            if runner is not None:
+                # Bind the session so teardown hooks release that session's state.
+                token = current_session_id.set(session_id)
+                try:
+                    await runner.cancel()
+                finally:
+                    current_session_id.reset(token)
 
     async def cancel(self, session_id: str) -> None:
-        await self._cancel_runner(session_id)
-        self.release_if_idle(session_id)
+        try:
+            await self._cancel_runner(session_id)
+        finally:
+            self.release_if_idle(session_id)
 
     def release_if_idle(self, session_id: str) -> None:
         """Release the session's connections unless it is live or has a parked task."""

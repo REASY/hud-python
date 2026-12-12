@@ -94,6 +94,24 @@ async def test_a_command_lost_in_flight_is_not_replayed_and_the_next_one_reconne
     assert flaky.accepted == 2
 
 
+async def test_close_interrupts_a_stalled_reconnect(tmp_path: Path) -> None:
+    async with shell(tmp_path) as (client, flaky, root):
+        flaky.stall()
+        await drop(client, flaky)
+        command = asyncio.create_task(client.run("touch unexpected"))
+        try:
+            await flaky.wait_until(stalled=1)
+            async with asyncio.timeout(2):
+                await asyncio.gather(client.close(), client.close())
+                with pytest.raises(ConnectionError, match="closed"):
+                    await command
+        finally:
+            flaky.release()
+            await asyncio.gather(command, return_exceptions=True)
+        await eventually(lambda: flaky.open == 0)
+        assert not (root / "unexpected").exists()
+
+
 async def test_a_command_timeout_covers_a_stalled_reconnect(tmp_path: Path) -> None:
     async with shell(tmp_path) as (client, flaky, _):
         flaky.stall()

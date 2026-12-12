@@ -56,6 +56,17 @@ uv run pytest -m "e2e and modal"                   # a Modal account
 uv run pytest -m e2e tests/e2e/test_cookbooks.py   # the cookbooks
 ```
 
+The SSH tests use a local relay to hold a reconnect handshake open during
+shutdown. Closing a client interrupts the pending handshake and joins the same
+close task for concurrent callers. The connection has five seconds to close
+before abort. Inference cancellation also bounds the process join at five
+seconds and the relay submission join at ten seconds. Run the lifecycle
+scenarios with asyncio diagnostics enabled.
+
+```bash
+uv run pytest --asyncio-debug tests/capabilities/test_ssh.py tests/environment/test_control_channel.py
+```
+
 The Codex checkpoint scenarios run with a working Linux bubblewrap workspace, including on
 hosts with unprivileged user namespaces. Supply the native Codex 0.171.0 binary to exercise
 the app-server against the local Responses fixture. The sandbox CI job installs that release.

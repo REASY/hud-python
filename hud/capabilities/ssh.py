@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import json
 import shlex
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 from urllib.parse import urlsplit
 
 import asyncssh
+
+from hud.utils.process import join_cleanup
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -42,7 +43,8 @@ class SSHClient(CapabilityClient):
         self.capability = capability
         self._conn = conn
         self._reconnect_lock = asyncio.Lock()
-        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
+        self._connecting: asyncio.Task[asyncssh.SSHClientConnection] | None = None
 
     @classmethod
     async def connect(cls, cap: Capability) -> Self:
@@ -141,20 +143,12 @@ class SSHClient(CapabilityClient):
                 conn.close()
                 raise SSHConnectionError("SSH command ended without an exit status")
             return completed
-        except (TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError) as primary:
             if process is not None:
                 try:
-                    process.terminate()
-                except (OSError, asyncssh.Error):
-                    process.close()
-                try:
-                    async with asyncio.timeout(SSH_SESSION_CLOSE_TIMEOUT_S):
-                        await process.wait_closed()
-                except (OSError, TimeoutError, asyncssh.Error):
-                    process.close()
-                    with contextlib.suppress(OSError, TimeoutError, asyncssh.Error):
-                        async with asyncio.timeout(SSH_SESSION_CLOSE_TIMEOUT_S):
-                            await process.wait_closed()
+                    await join_cleanup(asyncio.create_task(_terminate(process)))
+                except (OSError, asyncssh.Error) as cleanup:
+                    raise primary from cleanup
             raise
         except asyncssh.ChannelOpenError as exc:
             raise SSHConnectionError("SSH server rejected the session") from exc
@@ -168,35 +162,47 @@ class SSHClient(CapabilityClient):
             raise
 
     async def _connection(self) -> asyncssh.SSHClientConnection:
-        if self._closing:
+        if self._close_task is not None:
             raise SSHConnectionError("SSH client is closed")
         if not _is_closed(self._conn):
             return self._conn
 
         async with self._reconnect_lock:
-            if self._closing:
+            if self._close_task is not None:
                 raise SSHConnectionError("SSH client is closed")
             if not _is_closed(self._conn):
                 return self._conn
 
             last_error: Exception | None = None
             for attempt in range(SSH_RECONNECT_ATTEMPTS):
-                if self._closing:
+                if self._close_task is not None:
                     raise SSHConnectionError("SSH client is closed")
                 try:
-                    conn = await self._connect(self.capability)
+                    self._connecting = asyncio.create_task(self._connect(self.capability))
+                    try:
+                        conn = await self._connecting
+                    except asyncio.CancelledError as exc:
+                        owner = asyncio.current_task()
+                        if (
+                            self._close_task is not None
+                            and owner is not None
+                            and not owner.cancelling()
+                        ):
+                            raise SSHConnectionError("SSH client is closed") from exc
+                        raise
+                    finally:
+                        self._connecting = None
                 except (OSError, asyncssh.Error) as exc:
                     last_error = exc
-                    if self._closing:
+                    if self._close_task is not None:
                         raise SSHConnectionError("SSH client is closed") from exc
                     if attempt + 1 < SSH_RECONNECT_ATTEMPTS:
                         await asyncio.sleep(SSH_RECONNECT_BASE_DELAY_S * 2**attempt)
                     continue
-                if self._closing:
-                    conn.close()
-                    await conn.wait_closed()
-                    raise SSHConnectionError("SSH client is closed")
                 self._conn = conn
+                if self._close_task is not None:
+                    conn.abort()
+                    raise SSHConnectionError("SSH client is closed")
                 return conn
             raise SSHConnectionError(
                 f"SSH reconnect failed after {SSH_RECONNECT_ATTEMPTS} attempts"
@@ -273,10 +279,32 @@ class SSHClient(CapabilityClient):
         return self.capability.params.get("shell") in ("cmd", "powershell")
 
     async def close(self) -> None:
-        self._closing = True
-        async with self._reconnect_lock:
-            self._conn.close()
-            await self._conn.wait_closed()
+        """Stop reconnecting and share one bounded shutdown among all callers."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await join_cleanup(self._close_task)
+
+    async def _close(self) -> None:
+        if self._connecting is not None:
+            self._connecting.cancel()
+        try:
+            async with asyncio.timeout(SSH_SESSION_CLOSE_TIMEOUT_S):
+                async with self._reconnect_lock:
+                    self._conn.close()
+                    await self._conn.wait_closed()
+        except (OSError, asyncssh.Error):
+            self._conn.abort()
+            raise
+
+
+async def _terminate(process: asyncssh.SSHClientProcess[Any]) -> None:
+    try:
+        process.terminate()
+        async with asyncio.timeout(SSH_SESSION_CLOSE_TIMEOUT_S):
+            await process.wait_closed()
+    except (OSError, asyncssh.Error):
+        process.channel.abort()
+        raise
 
 
 def _is_closed(conn: asyncssh.SSHClientConnection) -> bool:

@@ -6,7 +6,8 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from hud.agents.claude.cli.protocol import ClaudeTurnError
-from hud.agents.cli import abort_cli_process, drive_cli_streams, join_cli_cleanup
+from hud.agents.cli import abort_cli_process, drive_cli_streams
+from hud.utils.process import join_cleanup
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -42,7 +43,7 @@ async def exchange(
         return await drive_cli_streams(process, reader, _stderr(process), frame or b"")
     except BaseException as exc:
         try:
-            await join_cli_cleanup(asyncio.create_task(abort_cli_process(process)))
+            await join_cleanup(asyncio.create_task(abort_cli_process(process)))
         except Exception as cleanup:
             if isinstance(exc, Exception):
                 raise ClaudeTurnError(

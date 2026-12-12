@@ -20,7 +20,8 @@ from hud.capabilities.inference import (
     PROTOCOL_VERSION,
     InferenceWait,
 )
-from hud.capabilities.ssh import SSHClient
+from hud.capabilities.ssh import SSH_SESSION_CLOSE_TIMEOUT_S, SSHClient
+from hud.utils.process import join_cleanup
 
 if TYPE_CHECKING:
     import http.client
@@ -170,6 +171,12 @@ class WaitingRelay:
             self._condition.notify_all()
 
 
+def _observe_exit(task: asyncio.Task[int]) -> None:
+    """The wait RPC owns command errors. Cancellation only retires the execution."""
+    if not task.cancelled():
+        task.exception()
+
+
 class GuardedInference:
     """A single noninteractive process bound to an active environment task."""
 
@@ -183,6 +190,7 @@ class GuardedInference:
         self._delivered: InferenceWait | None = None
         self._execution: asyncio.Task[int] | None = None
         self._ssh: SSHClient | None = None
+        self._close_task: asyncio.Task[None] | None = None
 
     async def start(self, capability: Capability, params: dict[str, Any]) -> None:
         command = params.get("command")
@@ -303,13 +311,26 @@ class GuardedInference:
         return {}
 
     async def close(self) -> None:
-        self.waiter.close()
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await join_cleanup(self._close_task)
+
+    async def _close(self) -> None:
         try:
-            if self._execution is not None:
-                self._execution.cancel()
-                await asyncio.gather(self._execution, return_exceptions=True)
-            if self._ssh is not None:
-                await self._ssh.close()
+            try:
+                self.waiter.close()
+                if self._execution is not None:
+                    self._execution.cancel()
+                    _, pending = await asyncio.wait(
+                        (self._execution,), timeout=SSH_SESSION_CLOSE_TIMEOUT_S
+                    )
+                    if pending:
+                        self._execution.add_done_callback(_observe_exit)
+                        raise TimeoutError("Inference process did not stop before SSH shutdown")
+                    _observe_exit(self._execution)
+            finally:
+                if self._ssh is not None:
+                    await self._ssh.close()
         finally:
             try:
                 await asyncio.to_thread(self.waiter.join_submission)

@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeAlias, TypeV
 import asyncssh
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from hud.agents.cli import PROCESS_CLOSE_TIMEOUT_S, join_cli_cleanup
+from hud.agents.cli import PROCESS_CLOSE_TIMEOUT_S
+from hud.utils.process import join_cleanup
 from hud.utils.time import now_iso
 
 if TYPE_CHECKING:
@@ -384,7 +385,7 @@ class CodexThread:
                 return
             self._phase = "aborting"
             self._close_task = asyncio.create_task(self._abort())
-        await join_cli_cleanup(self._close_task)
+        await join_cleanup(self._close_task)
 
     async def _abort(self) -> None:
         self._process.channel.abort()

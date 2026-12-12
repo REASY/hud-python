@@ -29,6 +29,21 @@ OUTPUT_DRAIN_TIMEOUT = 1.0
 TRUNCATION_MARKER = "[truncated]"
 
 
+async def join_cleanup(task: asyncio.Task[None]) -> None:
+    """Join an owned cleanup task even through repeated caller cancellation."""
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+    if cancelled is not None:
+        if not task.cancelled():
+            raise cancelled from task.exception()
+        raise cancelled
+    task.result()
+
+
 def output_writer(
     output: TextIO,
     *,

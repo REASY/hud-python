@@ -12,6 +12,7 @@ from hud.agents.base import Agent, ConfigT_co
 from hud.settings import settings
 from hud.telemetry.context import get_trace_headers
 from hud.utils.gateway import provider_api_key, routes_to_gateway
+from hud.utils.process import join_cleanup
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Sequence
@@ -30,21 +31,6 @@ _PROVIDER_URLS = {
     "anthropic": ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
     "openai": ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
 }
-
-
-async def join_cli_cleanup(task: asyncio.Task[None]) -> None:
-    """Wait for the owned channel to close even through repeated caller cancellation."""
-    cancelled: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.wait((task,))
-        except asyncio.CancelledError as exc:
-            cancelled = cancelled or exc
-    if cancelled is not None:
-        if not task.cancelled():
-            raise cancelled from task.exception()
-        raise cancelled
-    task.result()
 
 
 class CLIAgent(Agent[ConfigT_co]):
@@ -252,7 +238,7 @@ async def run_jsonl(
         stderr = raw.decode(errors="replace")
     except BaseException as primary:
         try:
-            await join_cli_cleanup(asyncio.create_task(abort_cli_process(process)))
+            await join_cleanup(asyncio.create_task(abort_cli_process(process)))
         except Exception as cleanup:
             raise primary from cleanup
         raise
