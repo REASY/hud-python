@@ -269,10 +269,20 @@ available from `hud.clients`. Each output stream is limited to 1 MiB.
    deliver directly. A successful return confirms that the relay flushed the reply.
 4. Prepare admission for the next request or close admission, then call
    `advance(wait)`. Call `wait(process_id)` again to collect the next wait or exit.
+   The relay reserves one follow-up while the previous response is being
+   delivered. Competing requests receive HTTP 409 until that caller takes
+   its turn and its response is ready.
 
 Each operation is asynchronous. Use `cancel(process_id)` to abandon the
-command. Collect or cancel it before grading. If delivery acknowledgement
-is lost, stop the run. Repeating delivery could repeat a side effect.
+command. Cancellation closes the submission socket and waits up to ten seconds
+for the submitting handler to finish. A timeout fails cancellation. After acceptance
+the host owns the upstream request. Collect or cancel the command before grading.
+If delivery acknowledgement is lost, stop the run. Repeating delivery could
+repeat a side effect.
+
+Disconnecting without detaching stops the process. A reconnect by session ID
+waits for that cleanup before claiming the session. A second connection cannot
+take over a live session.
 
 ## Workspace
 

@@ -670,25 +670,24 @@ class _ConnectionProxy(BaseHTTPRequestHandler):
         connection = connection_type(
             upstream.hostname or "",
             upstream.port,
-            timeout=300,
+            timeout=5 if waiter is not None else 300,
         )
         response_started = False
         try:
-            connection.request(self.command, path, body=body, headers=headers)
-            response = connection.getresponse()
             if waiter is not None:
-                ids = response.headers.get_all(RECEIPT_HEADER, [])
-                if (
-                    response.status != 202
-                    or len(ids) != 1
-                    or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", ids[0])
-                    or response.headers.get_all("Content-Length", []) != ["0"]
-                    or "Transfer-Encoding" in response.headers
-                ):
-                    self._fail(502, "invalid-inference-receipt")
-                    return False
-                response.close()
-                connection.close()
+                with waiter.submission(connection):
+                    connection.request(self.command, path, body=body, headers=headers)
+                    with connection.getresponse() as receipt:
+                        ids = receipt.headers.get_all(RECEIPT_HEADER, [])
+                        if (
+                            receipt.status != 202
+                            or len(ids) != 1
+                            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", ids[0])
+                            or receipt.headers.get_all("Content-Length", []) != ["0"]
+                            or "Transfer-Encoding" in receipt.headers
+                        ):
+                            self._fail(502, "invalid-inference-receipt")
+                            return False
                 delivery = waiter.receive(ids[0])
                 if delivery is None:
                     self.close_connection = True
@@ -705,6 +704,8 @@ class _ConnectionProxy(BaseHTTPRequestHandler):
                 self.connection.settimeout(None)
                 waiter.flushed()
                 return True
+            connection.request(self.command, path, body=body, headers=headers)
+            response = connection.getresponse()
             relayed = [
                 _field(key, value)
                 for key, value in response.getheaders()
@@ -769,11 +770,14 @@ class ConnectionRelay:
         self._thread.start()
 
     def stop(self) -> None:
-        if self.waiter is not None:
-            self.waiter.close()
+        waiter = self.waiter
+        if waiter is not None:
+            waiter.close()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
+        if waiter is not None:
+            waiter.join_submission()
 
 
 class Egress:

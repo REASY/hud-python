@@ -9,6 +9,7 @@ import hashlib
 import selectors
 import socket
 import threading
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -22,6 +23,9 @@ from hud.capabilities.inference import (
 from hud.capabilities.ssh import SSHClient
 
 if TYPE_CHECKING:
+    import http.client
+    from collections.abc import Generator
+
     import asyncssh
 
     from hud.capabilities.base import Capability
@@ -35,6 +39,8 @@ class WaitingRelay:
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._caller: socket.socket | None = None
+        self._upstream: socket.socket | None = None
+        self._submitting = False
         self._request_id: str | None = None
         self._reply: tuple[int, bytearray] | None = None
         self._flushed = False
@@ -45,8 +51,11 @@ class WaitingRelay:
     def begin(self, caller: socket.socket) -> bool:
         """Reserve the caller before submission, allowing one immediate follow-up."""
         with self._condition:
+            # advance() releases the previous socket before the queued handler wakes.
+            if self._queued:
+                return False
             if self._caller is not None:
-                if self._reply is None or self._queued:
+                if self._reply is None:
                     return False
                 self._queued = True
                 try:
@@ -57,6 +66,36 @@ class WaitingRelay:
                 return False
             self._caller = caller
             return True
+
+    @contextmanager
+    def submission(self, connection: http.client.HTTPConnection) -> Generator[None, None, None]:
+        """Own the upstream leg until the private receipt has been consumed."""
+        with self._condition:
+            if self._closed:
+                raise ConnectionAbortedError
+            self._submitting = True
+        try:
+            connection.connect()
+            with self._condition:
+                if self._closed:
+                    raise ConnectionAbortedError
+                assert connection.sock is not None
+                connection.sock.settimeout(300)
+                self._upstream = connection.sock
+            yield
+        finally:
+            try:
+                connection.close()
+            finally:
+                with self._condition:
+                    self._upstream = None
+                    self._submitting = False
+                    self._condition.notify_all()
+
+    def join_submission(self) -> None:
+        with self._condition:
+            if not self._condition.wait_for(lambda: not self._submitting, timeout=10):
+                raise TimeoutError("Inference submission did not stop within 10 seconds")
 
     def _check(self) -> None:
         if self._closed:
@@ -110,10 +149,11 @@ class WaitingRelay:
     def close(self) -> None:
         with self._condition:
             self._closed = True
-            if self._caller is not None and not self._flushed:
-                # Cancellation must wake a response writer blocked on a stalled reader.
+            for sock in (self._upstream, None if self._flushed else self._caller):
+                if sock is None:
+                    continue
                 try:
-                    self._caller.shutdown(socket.SHUT_RDWR)
+                    sock.shutdown(socket.SHUT_RDWR)
                 except OSError as exc:
                     if exc.errno not in (errno.ENOTCONN, errno.EBADF):
                         raise
@@ -261,4 +301,7 @@ class GuardedInference:
             if self._ssh is not None:
                 await self._ssh.close()
         finally:
-            self.relay.waiter = None
+            try:
+                await asyncio.to_thread(self.waiter.join_submission)
+            finally:
+                self.relay.waiter = None

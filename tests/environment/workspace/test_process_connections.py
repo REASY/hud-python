@@ -12,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -28,6 +30,7 @@ from hud.capabilities import Connection, SSHClient
 from hud.clients import HudClient, HudProtocolError, InferenceWait, ProcessExit, connect
 from hud.environment import process_guard
 from hud.environment.egress import ANY_HOST, BRIDGE_PORT, Peer
+from hud.environment.inference import WaitingRelay
 from hud.environment.process_guard import ProcessConnectionGuard, process_connections_supported
 from hud.runtime import LocalRuntime
 from tests.conftest import eventually
@@ -515,6 +518,40 @@ async def test_a_sessions_workspace_bindings_end_with_the_session(
     await scenario(echo_env(), tmp_path / "root")
 
 
+async def test_advance_reserves_the_queued_inference_caller() -> None:
+    """The next HTTP handler retains its place even before its thread wakes up."""
+    relay = WaitingRelay()
+    first, peer = socket.socketpair()
+    left, right = socket.socketpair()
+    late, other = socket.socketpair()
+    with first, peer, left, right, late, other, ThreadPoolExecutor(max_workers=2) as workers:
+        try:
+            assert relay.begin(first)
+
+            def deliver() -> None:
+                assert relay.receive("first") == (200, b"{}")
+                relay.flushed()
+
+            handler = workers.submit(deliver)
+            await eventually(lambda: relay.request_id() == "first")
+            relay.commit(200, bytearray(b"{}"))
+            handler.result(timeout=5)
+
+            # One refusal proves the other caller already reserved the follow-up.
+            rejected, queued = wait(
+                [workers.submit(relay.begin, sock) for sock in (left, right)],
+                return_when=FIRST_COMPLETED,
+                timeout=5,
+            )
+            assert len(rejected) == 1
+            assert not rejected.pop().result()
+            relay.advance()
+            assert not relay.begin(late)
+            assert queued.pop().result(timeout=5)
+        finally:
+            relay.close()
+
+
 @pytest.mark.e2e
 @pytest.mark.sandbox(rootless=True)
 async def test_parked_inference_process_preserves_caller_and_rotates_binding(
@@ -673,6 +710,61 @@ except TimeoutError:
                     await second.inference_process.resume(wait)
                 assert (await second.grade({"answer": "x"}))["tag"] == "a"
             assert grants == ["single"]
+
+
+@pytest.mark.e2e
+@pytest.mark.sandbox(rootless=True)
+@pytest.mark.parametrize("ending", ["cancel", "disconnect"])
+async def test_cancel_during_inference_submission(tmp_path: Path, ending: str) -> None:
+    """Cancellation releases both sockets before the host accepts the request."""
+    env = echo_env()
+    env.workspace(tmp_path / "root", network=False, require_isolation=True)
+    submitted = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def hold_receipt(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            assert await reader.readexactly(2) == b"{}"
+            submitted.set()
+            assert not await reader.read()
+            closed.set()
+        finally:
+            writer.close()
+
+    async with (
+        asyncio.timeout(25),
+        await asyncio.start_server(hold_receipt, "127.0.0.1", 0) as server,
+    ):
+        port = server.sockets[0].getsockname()[1]
+        binding = Connection(
+            "inference", "ssh", f"http://127.0.0.1:{port}", {"Authorization": "single"}
+        )
+        command = python(f"""
+import http.client
+client = http.client.HTTPConnection({binding.host!r})
+client.request("POST", "/v1/chat/completions", b"{{}}")
+client.getresponse()
+""")
+        async with LocalRuntime(env)(ECHO) as runtime:
+            async with connect(runtime) as client:
+                await client.bind([binding])
+                assert client.manifest is not None
+                session = client.manifest.session_id
+                await client.start_task("echo", {"tag": "a"})
+                process = client.inference_process
+                identifier = await process.start(command)
+                await submitted.wait()
+                if ending == "cancel":
+                    await process.cancel(identifier)
+                    await asyncio.wait_for(closed.wait(), 2)
+                    assert (await client.grade({"answer": "x"}))["tag"] == "a"
+                    return
+
+            async with connect(runtime) as resumed:
+                await resumed.hello(session, connections=[binding])
+                await asyncio.wait_for(closed.wait(), 2)
+                assert (await resumed.grade({"answer": "x"}))["tag"] == "a"
 
 
 @pytest.mark.e2e

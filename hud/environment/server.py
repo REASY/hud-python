@@ -203,7 +203,8 @@ class _ControlChannel:
         self.env = env
         # A runner whose session is not in ``live`` is parked.
         self.runners: dict[str, TaskRunner] = {}
-        self.live: set[str] = set()
+        # A disconnecting session retains its slot until the old relay has stopped.
+        self.live: dict[str, asyncio.Event | None] = {}
         self.processes: dict[str, GuardedInference] = {}
 
     async def inference(
@@ -329,7 +330,7 @@ class _Session:
         self.env = channel.env
         self.writer = writer
         self.id = "sess-" + secrets.token_hex(4)
-        channel.live.add(self.id)
+        channel.live[self.id] = None
         self._token = current_session_id.set(self.id)
         self._work: asyncio.Task[None] | None = None
         self._work_id: int | str | None = None
@@ -365,16 +366,24 @@ class _Session:
             next_frame.cancel()
             await self._stop_work()
             process = self.channel.processes.get(self.id)
-            if process is not None and (
-                not process.waiter.detached or process is not self._detached_process
-            ):
-                await self.channel.stop_process(self.id)
-            self.channel.live.discard(self.id)
-            # A started task stays parked for resume or a blind grade; its session's
-            # bindings are released only once nothing is parked or live, so callers
-            # that abort must cancel first.
-            self.channel.release_if_idle(self.id)
-            current_session_id.reset(self._token)
+            try:
+                if process is not None and (
+                    not process.waiter.detached or process is not self._detached_process
+                ):
+                    closing = asyncio.Event()
+                    self.channel.live[self.id] = closing
+                    try:
+                        await self.channel.stop_process(self.id)
+                    except BaseException:
+                        # Failed cleanup leaves no safe session for a successor.
+                        await self.channel.cancel(self.id)
+                        raise
+                    finally:
+                        closing.set()
+            finally:
+                self.channel.live.pop(self.id)
+                self.channel.release_if_idle(self.id)
+                current_session_id.reset(self._token)
 
     async def _receive(self, msg: dict[str, Any]) -> bool:
         """Act on one frame; False once the peer has said goodbye."""
@@ -463,6 +472,9 @@ class _Session:
             if not isinstance(requested, str):
                 await self._error(msg_id, -32602, "hello: 'session_id' must be a string")
                 return
+            closing = self.channel.live.get(requested)
+            if closing is not None:
+                await closing.wait()
             if requested in self.channel.live:
                 await self._error(msg_id, -32600, f"session {requested!r} has a live connection")
                 return
@@ -470,9 +482,9 @@ class _Session:
                 await self._error(msg_id, -32600, f"unknown session: {requested!r}")
                 return
             # Resume: this connection becomes the parked session.
-            self.channel.live.discard(self.id)
+            self.channel.live.pop(self.id)
             self.id = requested
-            self.channel.live.add(self.id)
+            self.channel.live[self.id] = None
             current_session_id.reset(self._token)
             self._token = current_session_id.set(self.id)
         raw_connections = params.get("connections", [])
