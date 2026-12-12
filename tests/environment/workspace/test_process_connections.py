@@ -699,6 +699,18 @@ except TimeoutError:
                     assert result.stdout == b"2\n"
                 elif outcome == "caller_timeout":
                     await eventually((tmp_path / "root" / "timed-out").exists)
+
+                    # The filesystem marker can reach us before the relay receives TCP EOF.
+                    async def caller_disconnected() -> bool:
+                        try:
+                            current = await process.wait(identifier)
+                        except HudProtocolError as exc:
+                            assert "disconnected" in str(exc)
+                            return True
+                        assert current == wait
+                        return False
+
+                    await eventually(caller_disconnected)
                     with pytest.raises(HudProtocolError, match="disconnected"):
                         await process.deliver(wait, status=200, body=b"{}")
                     await process.cancel(identifier)
