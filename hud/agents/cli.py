@@ -33,6 +33,21 @@ _PROVIDER_URLS = {
 }
 
 
+async def join_cli_cleanup(task: asyncio.Task[None]) -> None:
+    """Wait for the owned channel to close even through repeated caller cancellation."""
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+    if cancelled is not None:
+        if not task.cancelled():
+            raise cancelled from task.exception()
+        raise cancelled
+    task.result()
+
+
 class CLIAgent(Agent[ConfigT_co]):
     """Agent that runs a coding CLI in the environment's workspace; the CLI calls its model itself.
 

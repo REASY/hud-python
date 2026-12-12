@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeAlias, TypeV
 import asyncssh
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from hud.agents.cli import PROCESS_CLOSE_TIMEOUT_S
+from hud.agents.cli import PROCESS_CLOSE_TIMEOUT_S, join_cli_cleanup
 from hud.utils.time import now_iso
 
 if TYPE_CHECKING:
@@ -384,18 +384,10 @@ class CodexThread:
                 return
             self._phase = "aborting"
             self._close_task = asyncio.create_task(self._abort())
-        cancelled: asyncio.CancelledError | None = None
-        while not self._close_task.done():
-            try:
-                await asyncio.wait((self._close_task,))
-            except asyncio.CancelledError as exc:
-                cancelled = cancelled or exc
-        if cancelled is not None:
-            raise cancelled from self._close_task.exception()
-        self._close_task.result()
+        await join_cli_cleanup(self._close_task)
 
     async def _abort(self) -> None:
-        self._process.close()
+        self._process.channel.abort()
         for reader in (self._reader, self._stderr):
             reader.cancel()
         await asyncio.gather(self._reader, self._stderr, return_exceptions=True)
@@ -417,7 +409,15 @@ class CodexThread:
 
     async def _write(self, frame: dict[str, Any]) -> None:
         self._process.stdin.write(json.dumps(frame, separators=(",", ":")).encode() + b"\n")
-        await self._process.stdin.drain()
+        if asyncio.current_task() is self._reader:
+            await self._process.stdin.drain()
+            return
+        drain = asyncio.create_task(self._process.stdin.drain())
+        try:
+            await self._wait(drain)
+        finally:
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
 
     async def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self._check_reader()
