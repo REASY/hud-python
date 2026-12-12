@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 from hud.capabilities.base import Capability, CapabilityClient
+from hud.capabilities.inference import InferenceProcess
 from hud.capabilities.mcp import MCPClient
 from hud.capabilities.rfb import RFBClient
 from hud.capabilities.ssh import SSHClient
@@ -121,6 +122,7 @@ class HudClient:
         self._dial = dial
         self._ids = itertools.count(1)
         self._call_lock = asyncio.Lock()
+        self.inference_process = InferenceProcess(self._call)
         self._closed = False
         self.manifest: Manifest | None = None
         self.connections: tuple[Connection, ...] = ()

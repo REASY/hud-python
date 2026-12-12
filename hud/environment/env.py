@@ -375,6 +375,15 @@ class Environment:
         for workspace in self._workspaces.values():
             await workspace.sandbox_pid()
 
+    def inference_binding(self, session: str) -> tuple[Capability, ConnectionRelay]:
+        """Find the active task's sole process-bound inference connection."""
+        owned = [entry for entry in self._connections.values() if entry.session == session]
+        if len(owned) != 1 or owned[0].connection.name != "inference":
+            raise ValueError("expected one session-bound inference connection")
+        bound = owned[0]
+        workspace = next(name for name, ws in self._workspaces.items() if ws is bound.workspace)
+        return self.capability(workspace), bound.relay
+
     async def bind_connections(self, connections: Sequence[Connection], *, session: str) -> None:
         """Install one control session's controller connections into their workspaces.
 
@@ -390,6 +399,25 @@ class Environment:
             ]
             if owned == list(connections):
                 return
+            for current in owned:
+                held = self._connections[current.name]
+                if held.relay.waiter is not None:
+                    if not held.relay.waiter.detached:
+                        raise ValueError("detach the waiting inference process before rebinding")
+                    if len(connections) != 1 or len(owned) != 1:
+                        raise ValueError("cannot replace a running inference process binding")
+                    rotated = connections[0]
+                    if (current.name, current.capability, current.url) != (
+                        rotated.name,
+                        rotated.capability,
+                        rotated.url,
+                    ):
+                        raise ValueError("cannot redirect a running inference process")
+                    held.relay.connection = rotated
+                    self._connections[current.name] = _BoundConnection(
+                        rotated, held.workspace, held.peer, held.relay, session
+                    )
+                    return
             for connection in connections:
                 holder = self._connections.get(connection.name)
                 if holder is not None and holder.session != session:

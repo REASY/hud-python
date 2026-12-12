@@ -24,10 +24,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from hud.capabilities.inference import BODY_LIMIT, RECEIPT_HEADER
+
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
     from hud.capabilities.connection import Connection
+    from hud.environment.inference import WaitingRelay
 
 LOGGER = logging.getLogger("hud.environment.egress")
 
@@ -550,7 +553,7 @@ class _ConnectionProxy(BaseHTTPRequestHandler):
     """Fixed-upstream reverse proxy which replaces controller-owned headers."""
 
     protocol_version = "HTTP/1.1"
-    binding: Connection
+    relay: ConnectionRelay
 
     def log_message(self, format: str, *args: Any) -> None:
         """The bound process's traffic is not the environment's log."""
@@ -601,11 +604,39 @@ class _ConnectionProxy(BaseHTTPRequestHandler):
             chunks.append(chunk)
 
     def _forward(self) -> None:
+        waiter = self.relay.waiter
+        if waiter is None:
+            self._submit(None)
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            self.command != "POST"
+            or RECEIPT_HEADER in self.headers
+            or "Transfer-Encoding" in self.headers
+            or "Content-Encoding" in self.headers
+            or len(lengths) != 1
+            or not re.fullmatch(r"[0-9]{1,8}", lengths[0])
+            or not 0 < int(lengths[0]) <= BODY_LIMIT
+        ):
+            self._fail(400, "invalid-inference-request")
+            return
+        if not waiter.begin(self.connection):
+            self._fail(409, "inference-request-already-pending")
+            return
+        delivered = False
+        try:
+            delivered = bool(self._submit(waiter))
+        finally:
+            if not delivered:
+                waiter.close()
+
+    def _submit(self, waiter: WaitingRelay | None) -> bool | None:
+        binding = self.relay.connection
         request_target = urllib.parse.urlsplit(self.path)
         if request_target.scheme or request_target.netloc:
             self._fail(400, "absolute-request-target")
             return
-        upstream = urllib.parse.urlsplit(self.binding.url)
+        upstream = urllib.parse.urlsplit(binding.url)
         base_path = upstream.path.rstrip("/")
         request_path = request_target.path or "/"
         if not _is_canonical_path(request_path):
@@ -620,9 +651,7 @@ class _ConnectionProxy(BaseHTTPRequestHandler):
             self._fail(400, "invalid-request-body")
             return
 
-        replacements = {
-            name.casefold(): (name, value) for name, value in self.binding.headers.items()
-        }
+        replacements = {name.casefold(): (name, value) for name, value in binding.headers.items()}
         headers = {
             key: value
             for key, value in self.headers.items()
@@ -647,6 +676,35 @@ class _ConnectionProxy(BaseHTTPRequestHandler):
         try:
             connection.request(self.command, path, body=body, headers=headers)
             response = connection.getresponse()
+            if waiter is not None:
+                ids = response.headers.get_all(RECEIPT_HEADER, [])
+                if (
+                    response.status != 202
+                    or len(ids) != 1
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", ids[0])
+                    or response.headers.get_all("Content-Length", []) != ["0"]
+                    or "Transfer-Encoding" in response.headers
+                ):
+                    self._fail(502, "invalid-inference-receipt")
+                    return False
+                response.close()
+                connection.close()
+                delivery = waiter.receive(ids[0])
+                if delivery is None:
+                    self.close_connection = True
+                    return False
+                status, payload = delivery
+                self.connection.settimeout(15)
+                response_started = True
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+                self.connection.settimeout(None)
+                waiter.flushed()
+                return True
             relayed = [
                 _field(key, value)
                 for key, value in response.getheaders()
@@ -694,10 +752,11 @@ class ConnectionRelay:
 
     def __init__(self, connection: Connection) -> None:
         self.connection = connection
+        self.waiter: WaitingRelay | None = None
         handler = type(
             f"_{connection.name.title().replace('_', '')}ConnectionProxy",
             (_ConnectionProxy,),
-            {"binding": connection},
+            {"relay": self},
         )
         self._server = _RelayServer(("127.0.0.1", 0), handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -710,6 +769,8 @@ class ConnectionRelay:
         self._thread.start()
 
     def stop(self) -> None:
+        if self.waiter is not None:
+            self.waiter.close()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()

@@ -23,6 +23,7 @@ from hud.graders.base import Grade, grade_problems
 from hud.utils.process import run_until_terminated
 
 from .env import Answer, current_session_id
+from .inference import GuardedInference
 from .utils import (
     CONTROL_FRAME_LIMIT_BYTES,
     FrameTooLargeError,
@@ -203,6 +204,38 @@ class _ControlChannel:
         # A runner whose session is not in ``live`` is parked.
         self.runners: dict[str, TaskRunner] = {}
         self.live: set[str] = set()
+        self.processes: dict[str, GuardedInference] = {}
+
+    async def inference(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        if session_id not in self.runners:
+            raise RuntimeError("inference requires an active task")
+        process = self.processes.get(session_id)
+        if method == "start":
+            if process is not None:
+                raise RuntimeError("an inference process is already active")
+            capability, relay = self.env.inference_binding(session_id)
+            process = GuardedInference(relay)
+            await process.start(capability, params)
+            self.processes[session_id] = process
+            return {"process_id": str(process.process_id)}
+        if process is None:
+            raise RuntimeError("no active inference process")
+        if method == "cancel":
+            if params.get("process_id") != str(process.process_id):
+                raise RuntimeError("wrong inference process")
+            await self.stop_process(session_id)
+            return {}
+        result = await process.call(method, params)
+        if "exit_status" in result:
+            await self.stop_process(session_id)
+        return result
+
+    async def stop_process(self, session_id: str) -> None:
+        process = self.processes.pop(session_id, None)
+        if process is not None:
+            await process.close()
 
     async def start(self, session_id: str, task_id: str, args: dict[str, Any]) -> dict[str, Any]:
         await self._cancel_runner(session_id)
@@ -216,6 +249,8 @@ class _ControlChannel:
             raise
 
     async def grade(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if session_id in self.processes:
+            raise RuntimeError("collect or cancel the inference process before grading")
         runner = self.runners.pop(session_id, None)
         claim_sid = session_id
         if runner is None:
@@ -240,9 +275,12 @@ class _ControlChannel:
                 "resume one by sending hello with its session_id"
             )
         sid = parked[0]
+        if sid in self.processes:
+            raise RuntimeError("resume the active inference process before grading")
         return sid, self.runners.pop(sid)
 
     async def _cancel_runner(self, session_id: str) -> None:
+        await self.stop_process(session_id)
         runner = self.runners.pop(session_id, None)
         if runner is None:
             return
@@ -296,6 +334,7 @@ class _Session:
         self._work: asyncio.Task[None] | None = None
         self._work_id: int | str | None = None
         self._work_method = ""
+        self._detached_process: GuardedInference | None = None
 
     async def run(self, first: dict[str, Any], reader: asyncio.StreamReader) -> None:
         frames = aiter(_frames(first, reader))
@@ -325,6 +364,11 @@ class _Session:
         finally:
             next_frame.cancel()
             await self._stop_work()
+            process = self.channel.processes.get(self.id)
+            if process is not None and (
+                not process.waiter.detached or process is not self._detached_process
+            ):
+                await self.channel.stop_process(self.id)
             self.channel.live.discard(self.id)
             # A started task stays parked for resume or a blind grade; its session's
             # bindings are released only once nothing is parked or live, so callers
@@ -380,6 +424,17 @@ class _Session:
             match method:
                 case "hello":
                     await self._hello(msg_id, params)
+                case str() if method.startswith("inference."):
+                    if msg_id is None:
+                        raise ValueError("inference control requires a request ID")
+                    result = await self.channel.inference(
+                        self.id, method.removeprefix("inference."), params
+                    )
+                    await self._reply(msg_id, result)
+                    if method == "inference.detach":
+                        self._detached_process = self.channel.processes[self.id]
+                    elif method == "inference.resume":
+                        self._detached_process = None
                 case "tasks.list":
                     await self._reply(
                         msg_id, {"tasks": [t.manifest_entry() for t in self.env.tasks.values()]}
@@ -402,6 +457,9 @@ class _Session:
     async def _hello(self, msg_id: int | str | None, params: dict[str, Any]) -> None:
         requested = params.get("session_id")
         if requested is not None and requested != self.id:
+            if self.id in self.channel.processes:
+                await self._error(msg_id, -32600, "cannot transfer an active inference process")
+                return
             if not isinstance(requested, str):
                 await self._error(msg_id, -32602, "hello: 'session_id' must be a string")
                 return

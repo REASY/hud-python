@@ -25,11 +25,12 @@ import pytest
 
 from hud import Environment, Task
 from hud.capabilities import Connection, SSHClient
-from hud.clients import HudClient, HudProtocolError, connect
+from hud.clients import HudClient, HudProtocolError, InferenceWait, ProcessExit, connect
 from hud.environment import process_guard
 from hud.environment.egress import ANY_HOST, BRIDGE_PORT, Peer
 from hud.environment.process_guard import ProcessConnectionGuard, process_connections_supported
 from hud.runtime import LocalRuntime
+from tests.conftest import eventually
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
@@ -52,6 +53,14 @@ class Recorded(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "2")
         self.end_headers()
         self.wfile.write(b"ok")
+
+    def do_POST(self) -> None:
+        assert self.rfile.read(int(self.headers["Content-Length"])) == b"{}"
+        self.authorizations.append(self.headers.get("Authorization"))
+        self.send_response(202)
+        self.send_header("Content-Length", "0")
+        self.send_header("X-HUD-Parked-Request", f"request-{len(self.authorizations)}")
+        self.end_headers()
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -504,3 +513,195 @@ async def test_a_sessions_workspace_bindings_end_with_the_session(
     tmp_path: Path, scenario: Callable[[Environment, Path], Awaitable[None]]
 ) -> None:
     await scenario(echo_env(), tmp_path / "root")
+
+
+@pytest.mark.e2e
+@pytest.mark.sandbox(rootless=True)
+async def test_parked_inference_process_preserves_caller_and_rotates_binding(
+    tmp_path: Path,
+) -> None:
+    env = echo_env()
+    env.workspace(tmp_path / "root", network=False, require_isolation=True)
+    with upstream() as (port, grants):
+
+        def binding(token: str) -> Connection:
+            return Connection(
+                "inference", "ssh", f"http://127.0.0.1:{port}", {"Authorization": token}
+            )
+
+        command = python(f"""
+import http.client, os, sys
+from pathlib import Path
+client = http.client.HTTPConnection({binding("first").host!r}, timeout=10)
+client.request('POST', '/v1/chat/completions', b'{{}}', {{"X-HUD-Parked-Request": "forged"}})
+assert client.getresponse().status == 400
+print(os.getpid(), flush=True)
+for i in range(2):
+    client.request('POST', '/v1/chat/completions', b'{{}}')
+    if i:
+        Path("queued").touch()
+    response = client.getresponse()
+    print(os.getpid(), response.status, len(response.read()), flush=True)
+    print(i, file=sys.stderr, flush=True)
+""")
+        async with asyncio.timeout(30), LocalRuntime(env)(ECHO) as runtime:
+            async with connect(runtime) as first:
+                await first.bind([binding("first")])
+                assert first.manifest is not None
+                session = first.manifest.session_id
+                await first.start_task("echo", {"tag": "a"})
+                process = first.inference_process
+                identifier = await process.start(command)
+                wait = await process.wait(identifier)
+                assert isinstance(wait, InferenceWait), wait
+                assert wait.request_id == "request-1"
+                with pytest.raises(HudProtocolError, match="detach"):
+                    await first.bind([binding("second")])
+                await process.detach(wait)
+            async with connect(runtime) as second:
+                await second.hello(session, connections=[binding("second")])
+                process = second.inference_process
+                await process.resume(wait)
+                with pytest.raises(ValueError, match="HTTP 200"):
+                    await process.deliver(wait, status=202, body=b"{}")
+                await process.deliver(wait, status=200, body=b"x" * 262145)
+                await eventually((tmp_path / "root" / "queued").exists)
+                assert grants == ["first"]
+                await process.advance(wait)
+                later = await process.wait(identifier)
+                assert isinstance(later, InferenceWait)
+                assert later.request_id == "request-2"
+                await process.deliver(later, status=429, body=b"{}")
+                await process.advance(later)
+                result = await process.wait(identifier)
+                assert isinstance(result, ProcessExit)
+                assert result.exit_status == 0
+                pid, a, b = result.stdout.splitlines()
+                assert a == pid + b" 200 262145"
+                assert b == pid + b" 429 2"
+                assert result.stderr == b"0\n1\n"
+                assert grants == ["first", "second"]
+                assert (await second.grade({"answer": "x"}))["tag"] == "a"
+
+
+@pytest.mark.e2e
+@pytest.mark.sandbox(rootless=True)
+@pytest.mark.parametrize(
+    "outcome", ["cancel", "disconnect", "caller_timeout", "max_body", "concurrent"]
+)
+async def test_waiting_inference_requires_the_original_caller(tmp_path: Path, outcome: str) -> None:
+    env = echo_env()
+    env.workspace(tmp_path / "root", network=False, require_isolation=True)
+    with upstream() as (port, grants):
+        connection = Connection(
+            "inference", "ssh", f"http://127.0.0.1:{port}", {"Authorization": "single"}
+        )
+        timeout = 1 if outcome == "caller_timeout" else 20
+        command = python(f"""
+import http.client, time
+from pathlib import Path
+
+def submit():
+    client = http.client.HTTPConnection({connection.host!r}, timeout={timeout})
+    client.request("POST","/v1/chat/completions",b"{{}}")
+    return client
+
+client = submit()
+if {outcome!r} == "concurrent":
+    while not Path("ready").exists():
+        time.sleep(0.01)
+    assert submit().getresponse().status == 409
+    Path("rejected").touch()
+try:
+    response = client.getresponse()
+    print(len(response.read()))
+except TimeoutError:
+    client.close()
+    Path("timed-out").touch()
+    time.sleep(10)
+""")
+        async with asyncio.timeout(35), LocalRuntime(env)(ECHO) as runtime:
+            async with connect(runtime) as first:
+                process = first.inference_process
+                with pytest.raises(HudProtocolError, match="active task"):
+                    await process.start("exit 1")
+                await first.bind([connection])
+                assert first.manifest is not None
+                session = first.manifest.session_id
+                await first.start_task("echo", {"tag": "a"})
+                identifier = await process.start(command)
+                wait = await process.wait(identifier)
+                assert isinstance(wait, InferenceWait)
+                with pytest.raises(HudProtocolError, match="already active"):
+                    await process.start(command)
+                with pytest.raises(HudProtocolError, match="before grading"):
+                    await first.grade({"answer": "x"})
+                mismatch = wait.model_copy(update={"request_id": "wrong-request"})
+                with pytest.raises(HudProtocolError, match="waiter"):
+                    await process.detach(mismatch)
+                with pytest.raises(HudProtocolError, match="waiter"):
+                    await process.deliver(mismatch, status=200, body=b"{}")
+                if outcome == "max_body":
+                    body = b"{}" + b" " * (16 * 1024 * 1024 - 2)
+                    with pytest.raises(ValueError, match="16 MiB"):
+                        await process.deliver(wait, status=200, body=body + b" ")
+                    await process.deliver(wait, status=200, body=body)
+                    with pytest.raises(HudProtocolError, match="advance"):
+                        await process.deliver(wait, status=200, body=b"{}")
+                    await process.advance(wait)
+                    result = await process.wait(identifier)
+                    assert isinstance(result, ProcessExit)
+                    assert result.stdout == b"16777216\n"
+                elif outcome == "concurrent":
+                    (tmp_path / "root" / "ready").touch()
+                    await eventually((tmp_path / "root" / "rejected").exists)
+                    await process.deliver(wait, status=200, body=b"{}")
+                    await process.advance(wait)
+                    result = await process.wait(identifier)
+                    assert isinstance(result, ProcessExit)
+                    assert result.stdout == b"2\n"
+                elif outcome == "caller_timeout":
+                    await eventually((tmp_path / "root" / "timed-out").exists)
+                    with pytest.raises(HudProtocolError, match="disconnected"):
+                        await process.deliver(wait, status=200, body=b"{}")
+                    await process.cancel(identifier)
+                elif outcome == "cancel":
+                    await process.cancel(identifier)
+            async with connect(runtime) as second:
+                await second.hello(session, connections=[connection])
+                with pytest.raises(HudProtocolError, match="no active inference process"):
+                    await second.inference_process.resume(wait)
+                assert (await second.grade({"answer": "x"}))["tag"] == "a"
+            assert grants == ["single"]
+
+
+@pytest.mark.e2e
+@pytest.mark.sandbox(rootless=True)
+async def test_inference_process_reports_status_and_bounded_output(tmp_path: Path) -> None:
+    env = echo_env()
+    env.workspace(tmp_path / "root", network=False, require_isolation=True)
+    with upstream() as (port, grants):
+        connection = Connection(
+            "inference", "ssh", f"http://127.0.0.1:{port}", {"Authorization": "single"}
+        )
+        async with (
+            asyncio.timeout(30),
+            LocalRuntime(env)(ECHO) as runtime,
+            connect(runtime) as client,
+        ):
+            await client.bind([connection])
+            await client.start_task("echo", {"tag": "a"})
+            process = client.inference_process
+            identifier = await process.start("head -c 1048577 /dev/zero")
+            with pytest.raises(HudProtocolError, match="exceeded 1 MiB"):
+                await process.wait(identifier)
+            await process.cancel(identifier)
+            identifier = await process.start(
+                "cat; head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2; exit 42"
+            )
+            exit_result = await process.wait(identifier)
+            assert isinstance(exit_result, ProcessExit)
+            assert exit_result.exit_status == 42
+            assert exit_result.stdout == exit_result.stderr == bytes(1048576)
+            assert grants == []
+            assert (await client.grade({"answer": "x"}))["tag"] == "a"

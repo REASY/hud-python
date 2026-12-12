@@ -246,6 +246,34 @@ The bundled provider agents open these automatically based on which capabilities
 
 To open a protocol the SDK has no client for, register your own; see [a client for a new protocol](/v6/advanced/extending#a-client-for-a-new-protocol).
 
+### A guarded process waiting for inference
+
+`HudClient.inference_process` is for controllers that can hold one pending HTTP
+request across a control disconnect. Both SDK endpoints must support the
+protocol, and the controller must supply a compatible inference relay.
+Ordinary model endpoints cannot provide the pending request receipt.
+
+Start a task with one process-bound connection named `inference`. Call
+`await client.inference_process.start(command)` once to launch a noninteractive
+SSH command with stdin closed. Pass its UUID to `wait`. The result is either
+an `InferenceWait` identifying the request and output positions or a
+`ProcessExit` with the exit status, stdout and stderr. Both types are
+available from `hud.clients`. Each output stream is limited to 1 MiB.
+
+1. Call `detach(wait)` before intentionally closing the control connection.
+   Closing it without detaching cancels a running command.
+2. Reconnect to the same task session. Only the credential headers can rotate.
+   Call `resume(wait)` on the new client's `inference_process`.
+3. Call `deliver(wait, status=status, body=body)` once with the complete JSON
+   response, up to 16 MiB. A controller that kept the session attached can
+   deliver directly. A successful return confirms that the relay flushed the reply.
+4. Prepare admission for the next request or close admission, then call
+   `advance(wait)`. Call `wait(process_id)` again to collect the next wait or exit.
+
+Each operation is asynchronous. Use `cancel(process_id)` to abandon the
+command. Collect or cancel it before grading. If delivery acknowledgement
+is lost, stop the run. Repeating delivery could repeat a side effect.
+
 ## Workspace
 
 A `Workspace` is not itself a capability - it's the built-in workspace daemon. It serves `ssh` for agent access and, when enabled, file tracking for rollout telemetry. For `mcp`, `cdp`, and `rfb` you stand up the daemon yourself.
