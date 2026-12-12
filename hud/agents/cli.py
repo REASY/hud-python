@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import os
 import shlex
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
-
-import asyncssh
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, TypeVar
 
 from hud.agents.base import Agent, ConfigT_co
 from hud.settings import settings
@@ -17,7 +14,9 @@ from hud.telemetry.context import get_trace_headers
 from hud.utils.gateway import provider_api_key, routes_to_gateway
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Coroutine, Sequence
+
+    import asyncssh
 
     from hud.capabilities.connection import Connection
     from hud.capabilities.ssh import SSHClient
@@ -186,6 +185,48 @@ def powershell(script: str) -> str:
     return f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
 
 
+_Stderr = TypeVar("_Stderr")
+
+
+async def drive_cli_streams(
+    process: asyncssh.SSHClientProcess[bytes],
+    stdout: Coroutine[object, object, None],
+    stderr: Coroutine[object, object, _Stderr],
+    stdin: bytes | None,
+) -> _Stderr:
+    """Supervise one-shot streams together. A missing stdin leaves the channel open."""
+
+    async def send(frame: bytes) -> None:
+        if frame:
+            process.stdin.write(frame)
+            await process.stdin.drain()
+        process.stdin.write_eof()
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            output = group.create_task(stdout)
+            errors = group.create_task(stderr)
+            writer = group.create_task(send(stdin)) if stdin is not None else None
+    except ExceptionGroup as failures:
+        # Protocol callers classify the original exception when a single stream fails.
+        if len(failures.exceptions) == 1:
+            raise failures.exceptions[0] from failures
+        raise
+    output.result()
+    if writer is not None:
+        writer.result()
+    async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
+        await process.wait_closed()
+    return errors.result()
+
+
+async def abort_cli_process(process: asyncssh.SSHClientProcess[bytes]) -> None:
+    """Discard unsent bytes before waiting for channel closure."""
+    process.channel.abort()
+    async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
+        await process.wait_closed()
+
+
 async def run_jsonl(
     ssh: SSHClient,
     command: str,
@@ -196,23 +237,24 @@ async def run_jsonl(
 ) -> tuple[int, str]:
     """Stream one remote JSONL process and own its cancellation cleanup."""
     process = await ssh.create_process(command, connections=connections)
-    stderr_task = asyncio.create_task(process.stderr.read())
-    try:
-        if input_text is not None:
-            process.stdin.write(input_text.encode())
-            await process.stdin.drain()
-            process.stdin.write_eof()
+
+    async def read_stdout() -> None:
         while line := await process.stdout.readline():
             consume(line.decode(errors="replace"))
-        await process.wait_closed()
-        stderr = (await stderr_task).decode(errors="replace")
-    except BaseException:
-        process.close()
-        stderr_task.cancel()
-        await asyncio.gather(stderr_task, return_exceptions=True)
-        with contextlib.suppress(OSError, TimeoutError, asyncssh.Error):
-            async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
-                await process.wait_closed()
+
+    try:
+        raw = await drive_cli_streams(
+            process,
+            read_stdout(),
+            process.stderr.read(),
+            input_text.encode() if input_text is not None else None,
+        )
+        stderr = raw.decode(errors="replace")
+    except BaseException as primary:
+        try:
+            await join_cli_cleanup(asyncio.create_task(abort_cli_process(process)))
+        except Exception as cleanup:
+            raise primary from cleanup
         raise
 
     if process.returncode is None:

@@ -390,8 +390,8 @@ class CodexThread:
         self._process.channel.abort()
         for reader in (self._reader, self._stderr):
             reader.cancel()
-        await asyncio.gather(self._reader, self._stderr, return_exceptions=True)
         async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
+            await asyncio.gather(self._reader, self._stderr, return_exceptions=True)
             await self._process.wait_closed()
         self._phase = "closed"
 

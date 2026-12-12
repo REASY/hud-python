@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from hud.agents.claude.cli.protocol import ClaudeTurnError
-from hud.agents.cli import PROCESS_CLOSE_TIMEOUT_S, join_cli_cleanup
+from hud.agents.cli import abort_cli_process, drive_cli_streams, join_cli_cleanup
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -38,32 +38,11 @@ async def exchange(
 ) -> int:
     """Half-close stdin and join both readers, retaining only the stderr byte count."""
 
-    async def send() -> None:
-        if frame is not None:
-            process.stdin.write(frame)
-            await process.stdin.drain()
-        process.stdin.write_eof()
-
-    stderr = asyncio.create_task(_stderr(process))
-    stdout = asyncio.create_task(reader)
-    writer = asyncio.create_task(send())
-
-    async def abort() -> None:
-        process.channel.abort()
-        for task in (stdout, stderr, writer):
-            task.cancel()
-        async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
-            await asyncio.gather(stdout, stderr, writer, return_exceptions=True)
-            await process.wait_closed()
-
     try:
-        await asyncio.gather(stdout, stderr, writer)
-        async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
-            await process.wait_closed()
-        return stderr.result()
+        return await drive_cli_streams(process, reader, _stderr(process), frame or b"")
     except BaseException as exc:
         try:
-            await join_cli_cleanup(asyncio.create_task(abort()))
+            await join_cli_cleanup(asyncio.create_task(abort_cli_process(process)))
         except Exception as cleanup:
             if isinstance(exc, Exception):
                 raise ClaudeTurnError(
