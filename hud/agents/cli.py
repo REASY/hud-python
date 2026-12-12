@@ -89,6 +89,8 @@ async def resolve_executable(
     command: str,
     managed_paths: dict[str, str],
     runtime_config: RuntimeConfig | None,
+    *,
+    managed_only: bool = False,
 ) -> str:
     """Resolve a CLI against the live SSH target and its declared runtime config."""
     if ssh.capability.params.get("shell", "bash") in WINDOWS_SHELLS:
@@ -129,6 +131,8 @@ async def resolve_executable(
         if result.returncode == 0:
             return managed
 
+    if managed_only:
+        raise RuntimeError(f"Missing managed {command} for {platform}")
     lookup = f"where.exe {command}" if os_name == "windows" else f"command -v -- {command}"
     result = await ssh.run(lookup, check=False, encoding=None)
     if result.returncode != 0:

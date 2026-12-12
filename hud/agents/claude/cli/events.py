@@ -68,6 +68,62 @@ def agent_step(message: dict[str, Any]) -> AgentStep:
     )
 
 
+def tool_step(block: dict[str, Any], call: ToolCall, started_at: str, received_at: str) -> ToolStep:
+    """Convert a matched Claude tool result with its attachments."""
+    call_id = call.id
+    raw_result = block.get("content", [])
+    raw_items = raw_result if isinstance(raw_result, list) else [raw_result]
+    content: list[ContentBlock] = []
+    for index, item in enumerate(raw_items):
+        if isinstance(item, str):
+            content.append(TextContent(type="text", text=item))
+            continue
+        match item["type"]:
+            case "text":
+                content.append(TextContent(type="text", text=item["text"]))
+            case "image":
+                source = item["source"]
+                content.append(
+                    ImageContent(
+                        type="image",
+                        data=source["data"],
+                        mimeType=source["media_type"],
+                    )
+                )
+            case "document" if item["source"]["type"] in ("base64", "text"):
+                # The CLI's Read on a PDF.
+                source = item["source"]
+                uri = f"document://{call_id}/{index}"
+                resource: TextResourceContents | BlobResourceContents = (
+                    BlobResourceContents(
+                        uri=uri,
+                        mimeType=source.get("media_type"),
+                        blob=source["data"],
+                    )
+                    if source["type"] == "base64"
+                    else TextResourceContents(
+                        uri=uri,
+                        mimeType=source.get("media_type"),
+                        text=source["data"],
+                    )
+                )
+                content.append(EmbeddedResource(type="resource", resource=resource))
+            case kind:
+                logger.warning("unsupported Claude tool result block: %s", kind)
+                content.append(TextContent(type="text", text=f"[unsupported {kind} block]"))
+
+    return ToolStep(
+        call=call,
+        result=ToolResult(
+            call_id=call_id,
+            content=content,
+            isError=bool(block.get("is_error")),
+        ),
+        started_at=started_at,
+        ended_at=received_at,
+    )
+
+
 class ClaudeEvents:
     """Translate Claude CLI stream messages into canonical HUD steps."""
 
@@ -104,61 +160,7 @@ class ClaudeEvents:
                     call_id = block["tool_use_id"]
                     call, started_at = self.pending_calls.pop(call_id)
 
-                    raw_result = block.get("content")
-                    raw_items = raw_result if isinstance(raw_result, list) else [raw_result]
-                    content: list[ContentBlock] = []
-                    for index, item in enumerate(raw_items):
-                        if isinstance(item, str):
-                            content.append(TextContent(type="text", text=item))
-                            continue
-                        match item["type"]:
-                            case "text":
-                                content.append(TextContent(type="text", text=item["text"]))
-                            case "image":
-                                source = item["source"]
-                                content.append(
-                                    ImageContent(
-                                        type="image",
-                                        data=source["data"],
-                                        mimeType=source["media_type"],
-                                    )
-                                )
-                            case "document" if item["source"]["type"] in ("base64", "text"):
-                                # The CLI's Read on a PDF.
-                                source = item["source"]
-                                uri = f"document://{call_id}/{index}"
-                                resource: TextResourceContents | BlobResourceContents = (
-                                    BlobResourceContents(
-                                        uri=uri,
-                                        mimeType=source.get("media_type"),
-                                        blob=source["data"],
-                                    )
-                                    if source["type"] == "base64"
-                                    else TextResourceContents(
-                                        uri=uri,
-                                        mimeType=source.get("media_type"),
-                                        text=source["data"],
-                                    )
-                                )
-                                content.append(EmbeddedResource(type="resource", resource=resource))
-                            case kind:
-                                logger.warning("unsupported Claude tool result block: %s", kind)
-                                content.append(
-                                    TextContent(type="text", text=f"[unsupported {kind} block]")
-                                )
-
-                    self.run.record(
-                        ToolStep(
-                            call=call,
-                            result=ToolResult(
-                                call_id=call_id,
-                                content=content,
-                                isError=bool(block.get("is_error")),
-                            ),
-                            started_at=started_at,
-                            ended_at=received_at,
-                        )
-                    )
+                    self.run.record(tool_step(block, call, started_at, received_at))
                     saw_result = True
                 if saw_result:
                     self.agent_started_at = received_at

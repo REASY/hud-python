@@ -24,11 +24,14 @@ from hud.agents.types import ClaudeCLIConfig
 from hud.telemetry.context import get_trace_headers
 from hud.utils.time import now_iso
 
+from .checkpoint import ClaudeConversation
 from .events import ClaudeEvents
 
 if TYPE_CHECKING:
     from hud.capabilities.ssh import SSHClient
     from hud.eval.run import Run
+
+    from .protocol import ClaudeContinuation, ClaudeLaunchProfile
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,18 @@ class ClaudeCLIAgent(CLIAgent[ClaudeCLIConfig]):
 
     config_cls = ClaudeCLIConfig
     provider = "anthropic"
+
+    async def open_conversation(
+        self,
+        run: Run,
+        *,
+        profile: ClaudeLaunchProfile,
+        checkpoint: ClaudeContinuation | None = None,
+    ) -> ClaudeConversation:
+        """Attach to a guarded workspace without launching Claude or running inference."""
+        return await ClaudeConversation.open(
+            run, self.config, profile, checkpoint, _MANAGED_CLAUDE_PATHS
+        )
 
     async def __call__(self, run: Run) -> None:
         endpoint = model_endpoint(run, self.provider, gateway=self.config.gateway)

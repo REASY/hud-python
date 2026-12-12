@@ -90,6 +90,51 @@ The SDK also ships HUD's older [provider agents](#provider-agents), which are de
   than rerouted. Only an unsandboxed workspace (its `ssh` capability declares `isolation="none"`, as
   one without `bwrap` does) gives the CLI its key directly.
 
+### Continuing a Claude Code conversation between user turns
+
+An entered `Run` can drive one explicit input at a time on a guarded Linux workspace.
+Supply a process-bound `inference` connection and the platform, version and SHA-256 of
+the managed, read-only Claude Code executable. The workspace must preserve its
+working directory and private configuration tree between launches.
+
+```python
+from uuid import uuid4
+
+from hud.agents import ClaudeCLIAgent
+from hud.agents.claude.cli import ClaudeCompleted, ClaudeLaunchProfile
+from hud.agents.types import ClaudeCLIConfig
+
+agent = ClaudeCLIAgent(ClaudeCLIConfig(model="claude-sonnet-4-6"))
+profile = ClaudeLaunchProfile(platform="linux-x64", version=version, sha256=digest)
+conversation = await agent.open_conversation(run, profile=profile)
+outcome = await conversation.turn(run.prompt_text, input_uuid=uuid4(), remaining_steps=4)
+remaining = 4 - outcome.model_responses
+if isinstance(outcome, ClaudeCompleted) and remaining > 0:
+    resumed = await agent.open_conversation(
+        run, profile=profile, checkpoint=outcome.continuation
+    )
+    follow_up = await resumed.turn("Check the result", input_uuid=uuid4(), remaining_steps=remaining)
+```
+
+Opening verifies the workspace without launching Claude. Each turn starts a new
+print-mode process and verifies the native transcript after exit. Keep the same
+logical run and reattach its client before resuming on a restored workspace.
+Use a fresh UUID per input. Each item in `outcome.responses` includes the
+message ID, stop reason and tool use IDs. Count model responses for the budget.
+Claude's `num_turns` can also count individual tools.
+
+The caller owns the remaining balance and deadline. Omit `remaining_steps` for
+unlimited steps. At zero, or on `ClaudeExhausted`, grade once and stop.
+Only a verified completion with remaining capacity can be resumed. The SDK
+reports observed activity. Hard per-request enforcement requires a host proxy.
+A `ClaudeTurnError` with disposition `rejected` means the input was refused
+before dispatch. Stop on other errors and never replay an uncertain input.
+
+This profile uses `bypassPermissions` with Bash, Edit and Read. Narrow the
+tool set with whole names in `disallowed_tools`. Custom `allowed_tools` entries
+are permission rules. Leave `env` and the deprecated `max_steps` unset.
+MCP, RFB, background tasks, subagents and compaction are unsupported.
+
 ### Continuing a Codex thread between user turns
 
 A rollout driver can keep a task open while it restarts the Codex process inside a guarded

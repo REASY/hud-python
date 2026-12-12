@@ -65,6 +65,14 @@ HUD_TEST_CODEX_BIN=/path/to/codex/bin/codex \
   uv run pytest -m "e2e and sandbox" tests/agents/test_codex_checkpoint.py
 ```
 
+The Claude checkpoint scenarios mount the packaged Linux x64 glibc Claude Code
+2.1.330 executable read-only in a guarded workspace. The suite checks its SHA-256
+and drives a local recording Messages origin.
+
+```bash
+HUD_TEST_CLAUDE_BIN=/path/to/claude uv run pytest -m "e2e and sandbox" tests/agents/test_claude_checkpoint.py
+```
+
 ### Writing Tests
 
 Write a test only when it would catch a break a user would notice; a change
