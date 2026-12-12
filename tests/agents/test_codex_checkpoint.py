@@ -304,6 +304,7 @@ for line in sys.stdin:
         "lost-start",
         "lost-completion",
         "early-item-lost",
+        "double-cancel",
         "early-item-wrong",
         "early-item-ack",
         "lost-clean",
@@ -347,6 +348,16 @@ async def test_app_server_faults_do_not_replay_user_inputs(tmp_path: Path, mode:
             return
         thread = await agent.open_thread(run)
         try:
+            if mode == "double-cancel":
+                closing = asyncio.create_task(thread.aclose())
+                await asyncio.sleep(0)
+                closing.cancel()
+                await asyncio.sleep(0)
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await closing
+                await thread.aclose()
+                return
             if mode in ("inventory-refused", "reuse-turn"):
                 mark = await thread.turn("run once")
                 if mode == "inventory-refused":

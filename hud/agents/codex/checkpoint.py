@@ -384,11 +384,15 @@ class CodexThread:
                 return
             self._phase = "aborting"
             self._close_task = asyncio.create_task(self._abort())
-        try:
-            await asyncio.shield(self._close_task)
-        except asyncio.CancelledError:
-            await self._close_task
-            raise
+        cancelled: asyncio.CancelledError | None = None
+        while not self._close_task.done():
+            try:
+                await asyncio.wait((self._close_task,))
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+        if cancelled is not None:
+            raise cancelled from self._close_task.exception()
+        self._close_task.result()
 
     async def _abort(self) -> None:
         self._process.close()

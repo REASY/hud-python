@@ -163,7 +163,8 @@ After the runtime restores the same guest session and provides its authorized cl
 `run.reattach(client)` and `await agent.open_thread(run, checkpoint=checkpoint)`. The SDK
 checks the host trace position and the last completed turn in the workspace's private Codex
 home before accepting another input. Call `turn(second_input)` on that thread, then close it.
-The rollout owner grades the logical run once.
+Concurrent calls to `aclose()` wait for the same shutdown. Cancelling a caller
+does not interrupt the shared SSH cleanup. The rollout owner grades the logical run once.
 
 A user turn may include multiple inference requests and tool calls. A checkpoint becomes
 available after the turn finishes successfully. Quiescing ends Codex-owned interactive
