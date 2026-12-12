@@ -747,6 +747,8 @@ client.request("POST", "/v1/chat/completions", b"{{}}")
 if {ending!r}=="caller":
     import time
     from pathlib import Path
+    while not Path("submitted").exists():
+        time.sleep(0.01)
     client.close()
     Path("closed").touch()
     time.sleep(10)
@@ -763,6 +765,7 @@ else:
                 identifier = await process.start(command)
                 await submitted.wait()
                 if ending == "caller":
+                    (tmp_path / "root" / "submitted").touch()
                     await eventually((tmp_path / "root" / "closed").exists)
                     with pytest.raises(HudProtocolError, match="disconnected"):
                         await asyncio.wait_for(process.wait(identifier), 2)

@@ -363,25 +363,25 @@ class _Session:
                 if not await self._receive(msg):
                     return
         finally:
-            next_frame.cancel()
-            await self._stop_work()
-            process = self.channel.processes.get(self.id)
+            closing = asyncio.Event()
+            self.channel.live[self.id] = closing
             try:
+                next_frame.cancel()
+                await asyncio.gather(next_frame, return_exceptions=True)
+                await self._stop_work()
+                process = self.channel.processes.get(self.id)
                 if process is not None and (
                     not process.waiter.detached or process is not self._detached_process
                 ):
-                    closing = asyncio.Event()
-                    self.channel.live[self.id] = closing
                     try:
                         await self.channel.stop_process(self.id)
                     except BaseException:
                         # Failed cleanup leaves no safe session for a successor.
                         await self.channel.cancel(self.id)
                         raise
-                    finally:
-                        closing.set()
             finally:
                 self.channel.live.pop(self.id)
+                closing.set()
                 self.channel.release_if_idle(self.id)
                 current_session_id.reset(self._token)
 
@@ -400,7 +400,7 @@ class _Session:
             await self._reply(msg_id, {"cancelled": True})
         elif self._work is not None:
             await self._error(msg_id, -32600, f"{method}: a task call is still running")
-        elif method in ("tasks.start", "tasks.grade"):
+        elif method in ("tasks.start", "tasks.grade", "inference.wait"):
             self._work = asyncio.create_task(self._handle(msg))
             self._work_id, self._work_method = msg_id, method
         else:

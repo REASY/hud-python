@@ -45,6 +45,7 @@ class WaitingRelay:
         self._reply: tuple[int, bytearray] | None = None
         self._flushed = False
         self._closed = False
+        self._disconnected = False
         self._queued = False
         self.detached = False
 
@@ -75,10 +76,11 @@ class WaitingRelay:
                 raise ConnectionAbortedError
             self._submitting = True
         try:
+            with self._condition:
+                self._check()
             connection.connect()
             with self._condition:
-                if self._closed:
-                    raise ConnectionAbortedError
+                self._check()
                 assert connection.sock is not None
                 connection.sock.settimeout(300)
                 self._upstream = connection.sock
@@ -98,14 +100,22 @@ class WaitingRelay:
                 raise TimeoutError("Inference submission did not stop within 10 seconds")
 
     def _check(self) -> None:
+        if self._disconnected:
+            raise ConnectionAbortedError("inference caller disconnected or pipelined a request")
         if self._closed:
             raise RuntimeError("inference relay closed")
-        if self._caller is None or self._request_id is None or self._flushed:
+        if (
+            self._caller is None
+            or (self._request_id is None and not self._submitting)
+            or self._flushed
+        ):
             return
         with selectors.DefaultSelector() as selector:
             selector.register(self._caller, selectors.EVENT_READ)
             if selector.select(0):
-                raise RuntimeError("inference caller disconnected or pipelined a request")
+                self._disconnected = True
+                self.close()
+                raise ConnectionAbortedError("inference caller disconnected or pipelined a request")
 
     def request_id(self) -> str | None:
         with self._condition:
