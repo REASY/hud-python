@@ -32,6 +32,20 @@ if TYPE_CHECKING:
 
 _BUILTINS = ("Bash", "Edit", "Read")
 
+_PROBE = r"""
+import os
+import pwd
+import sys
+
+executable, path, shell = sys.argv[1:]
+if not os.statvfs(executable).f_flag & os.ST_RDONLY:
+    sys.exit(1)
+home = os.environ.get("HOME")
+if home is None:
+    home = pwd.getpwuid(os.getuid()).pw_dir
+sys.stdout.buffer.write("\0".join((home, path, shell)).encode())
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class _GuestEnvironment:
@@ -178,15 +192,12 @@ class ClaudeConversation:
         path = shlex.quote(self.executable)
         command = (
             f'set -eu; cd -- {shlex.quote(self.cwd)}; test "$(pwd -P)" = {shlex.quote(self.cwd)}; '
-            "python3 -I -S -c 'import os,sys;"
-            f"sys.exit(not os.statvfs(sys.argv[1]).f_flag & os.ST_RDONLY)' {path}; "
             f'test -x {path}; test ! -L {path}; test "$(readlink -f {path})" = {path}; '
             f'test "$(head -c 4 {path})" = "$(printf \'\\177ELF\')"; '
             f"printf '%s  %s\\n' {self.profile.sha256} {path} | sha256sum -c - >/dev/null; "
-            # When HOME is unset, the guest shell resolves ~ from its account database.
-            'if [ -z "${HOME+x}" ]; then HOME=~; fi; '
-            'test -x "$SHELL"; '
-            'printf "%s\\0%s\\0%s" "$HOME" "$PATH" "$SHELL"'
+            'test -f "$SHELL"; test -x "$SHELL"; export HOME; '
+            f"python3 -I -S -c {shlex.quote(_PROBE)} {path} "
+            '"$PATH" "$SHELL"'
         )
         result = await self.ssh.run(command, check=False, encoding=None)
         require(result.returncode == 0, "executable digest, working directory or guest shell")

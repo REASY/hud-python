@@ -134,7 +134,8 @@ This profile uses `bypassPermissions` with Bash, Edit and Read. Narrow the
 tool set with whole names in `disallowed_tools`. Custom `allowed_tools` entries
 are permission rules. Leave `env` and the deprecated `max_steps` unset.
 The CLI keeps the workspace's `HOME`, `PATH` and `SHELL` across launches.
-If `HOME` is unset, the guest shell resolves the account's home directory.
+If `HOME` is unset, the SDK looks up the guest user's home directory in the
+guest account database. Set `SHELL` to an absolute path to an executable file.
 Keep these settings stable when resuming. Claude stores its private state
 separately in `CLAUDE_CONFIG_DIR`. Opening and verification each have a
 30-second limit, subject to any shorter configured timeout.

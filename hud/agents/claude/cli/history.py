@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shlex
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from hud.agents.claude.cli._process import exchange, verification_deadline
@@ -149,6 +150,29 @@ def _prompt_preview(text: str) -> str:
     return preview
 
 
+def _request_blob(turn: TurnStream, batch: int, row: dict[str, Any]) -> str:
+    """Verify Claude's replay copy of an assistant message with direct tool calls."""
+    require(set(row) == {"type", "sessionId", "hash", "message"}, "request blob fields")
+    start = turn.batches[batch - 1].end if batch else 1
+    stop = turn.batches[batch].first_result
+    content = []
+    direct = False
+    for frame in turn.frames[start:stop]:
+        part = frame["message"]["content"][0]
+        if part["type"] == "tool_use" and part.get("caller") == {"type": "direct"}:
+            part = {key: value for key, value in part.items() if key != "caller"}
+            direct = True
+        content.append(part)
+    message = {"role": "assistant", "content": content}
+    require(direct and row["message"] == message, "request blob assistant")
+    encoded = json.dumps(
+        message, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    require(digest == row["hash"], "request blob hash")
+    return digest
+
+
 def _verify(
     raw: bytearray, length: int, previous: ClaudeContinuation | None, turn: TurnStream
 ) -> None:
@@ -168,6 +192,8 @@ def _verify(
         if batch.end - batch.first_result > 1
         for position in range(batch.first_result, batch.end + 1)
     }
+    followups = {batch.end: i for i, batch in enumerate(turn.batches[:-1])}
+    blob: str | None = None
     indexed_until = 0
     deferred_limit: str | None = None
     indexed_leaf: str | None = None
@@ -191,7 +217,15 @@ def _verify(
             and not row.get("isSynthetic"),
             "history identity",
         )
-        if kind not in {"user", "assistant", "attachment"}:
+        if blob is not None:
+            require(
+                kind == "api-request"
+                and isinstance(row["tail"], list)
+                and row["tail"][:1] == [blob],
+                "request blob reference",
+            )
+            blob = None
+        if kind not in {"user", "assistant", "attachment", "api-request-blob"}:
             require(
                 uid is None and "parentUuid" not in row and "message" not in row,
                 "metadata placement",
@@ -248,6 +282,10 @@ def _verify(
             trailer.append(kind)
             continue
         require(not limit, "records following turn limit")
+        if kind == "api-request-blob":
+            require(not calls and index in followups, "request blob placement")
+            blob = _request_blob(turn, followups.pop(index), row)
+            continue
         if kind == "queue-operation":
             require(row["operation"] == ("dequeue" if queued else "enqueue"), "queue order")
             queued = not queued
@@ -309,6 +347,7 @@ def _verify(
         leaf = uid
     require(
         not calls
+        and blob is None
         and not pending_index
         and not queued
         and index == len(turn.frames)

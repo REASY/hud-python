@@ -41,7 +41,7 @@ _PROFILE = ClaudeLaunchProfile(
 )
 
 
-def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None) -> Reply:
+def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None, direct: bool = False) -> Reply:
     stream: list[bytes] = []
 
     def emit(kind: str, **fields: object) -> None:
@@ -80,7 +80,11 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None) -> Reply:
                 delta={"type": "signature_delta", "signature": "fixture"},
             )
         elif isinstance(b, str):
-            emit("content_block_start", index=i, content_block={"type": "text", "text": ""})
+            emit(
+                "content_block_start",
+                index=i,
+                content_block={"type": "text", "text": "", "citations": None},
+            )
             emit("content_block_delta", index=i, delta={"type": "text_delta", "text": b})
         else:
             name, arguments = b if isinstance(b, tuple) else ("Read", {"file_path": str(b)})
@@ -92,6 +96,7 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None) -> Reply:
                     "id": "toolu_" + uuid4().hex,
                     "name": name,
                     "input": {},
+                    **({"caller": {"type": "direct"}} if direct else {}),
                 },
             )
             emit(
@@ -121,6 +126,7 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None) -> Reply:
         "resume",
         "tamper",
         "in_turn_rewrite",
+        "changed_blob",
         "unavailable",
         "no_tools",
         "batch32",
@@ -128,6 +134,8 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None) -> Reply:
         "multiblock",
         "batch_limit",
         "environment",
+        "unset_home",
+        "directory_shell",
         "redacted",
         "tagged",
         "edit",
@@ -145,10 +153,24 @@ async def test_guarded_claude_conversation(
     a.write_text("alpha")
     b.write_text("beta")
     count = {"batch32": 32, "multiblock": 32, "batch_limit": 32, "batch33": 33}.get(scenario, 2)
-    initial = _reply(None, "Reading", a, *([b] * (count - 1)))
+    initial = _reply(
+        None,
+        "Reading",
+        a,
+        *([b] * (count - 1)),
+        direct=scenario in {"resume", "multiblock", "changed_blob"},
+    )
     config = ClaudeCLIConfig(model=_MODEL)
     env: dict[str, str] = {}
-    if scenario == "tagged":
+    if scenario == "directory_shell":
+        env = {"SHELL": str(workspace)}
+    elif scenario == "unset_home":
+        env = {"HOME": str(workspace), "SHELL": "/bin/sh"}
+        (workspace / ".bash_profile").write_text(
+            'unset HOME\nexec /bin/sh -c "$BASH_EXECUTION_STRING"\n'
+        )
+        initial = _reply("ready")
+    elif scenario == "tagged":
         initial = _reply("ready")
     elif scenario == "environment":
         probe = workspace / "bin" / "hudprobe"
@@ -179,13 +201,21 @@ async def test_guarded_claude_conversation(
         initial = Reply(
             status=503, json={"error": {"type": "overloaded_error", "message": "fixture"}}
         )
+    followup = _reply(None, "ready") if scenario == "multiblock" else _reply("ready")
+    if scenario == "changed_blob":
+        rewrite = (
+            'set -- "$CLAUDE_CONFIG_DIR"/projects/*/*.jsonl; '
+            'timeout 5 sh -c \'until grep -q api-request-blob "$1"; do sleep 0.05; done\' sh "$1"'
+            " && sed -i '/api-request-blob/s/Reading/Changed/' \"$1\""
+        )
+        followup = _reply(("Bash", {"command": rewrite}))
     services.route(
         "gateway",
         "POST",
         "/v1/messages",
         initial,
-        _reply(None, "ready") if scenario == "multiblock" else _reply("ready"),
-        _reply("Reading", b, a),
+        followup,
+        _reply("done") if scenario == "changed_blob" else _reply("Reading", b, a),
     )
     task = workspace_task(
         workspace,
@@ -216,9 +246,22 @@ async def test_guarded_claude_conversation(
                 with pytest.raises(ClaudeTurnError) as rejected:
                     await ClaudeCLIAgent(invalid).open_conversation(run, profile=_PROFILE)
                 assert rejected.value.disposition == "rejected"
+            if scenario == "directory_shell":
+                with pytest.raises(ClaudeTurnError, match="guest shell"):
+                    await agent.open_conversation(run, profile=_PROFILE)
+                assert not services.requests("gateway", "POST", "/v1/messages")
+                return
             first = await agent.open_conversation(run, profile=_PROFILE)
             setup = len(run.trace.steps)
             uid = uuid4()
+            if scenario == "unset_home":
+                ssh = await client.open("ssh")
+                assert isinstance(ssh, SSHClient)
+                await ssh.run('test -z "${HOME+x}"', check=True)
+                answer = await first.turn("Line 1\r\nLine 2", input_uuid=uid)
+                assert isinstance(answer, ClaudeCompleted)
+                await first.verify()
+                return
             if scenario == "tagged":
                 tagged = await first.turn("<task>Read the file</task>", input_uuid=uid)
                 assert isinstance(tagged, ClaudeCompleted)
@@ -239,6 +282,11 @@ async def test_guarded_claude_conversation(
                 assert run.trace.steps[setup].source == "user"
                 (req,) = services.requests("gateway", "POST", "/v1/messages")
                 assert not req.json.get("tools")
+                return
+            if scenario == "changed_blob":
+                with pytest.raises(ClaudeTurnError, match="request blob assistant"):
+                    await first.turn(run.prompt_text, input_uuid=uid, remaining_steps=3)
+                assert len(run.trace.steps) == setup
                 return
             if scenario == "batch33":
                 with pytest.raises(ClaudeTurnError, match="tool batch"):
