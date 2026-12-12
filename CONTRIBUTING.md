@@ -49,7 +49,7 @@ when selected. They skip themselves when what they need is missing:
 
 ```bash
 uv run pytest -m "e2e and docker"                  # a running Docker daemon
-uv run pytest -m "e2e and sandbox"                 # Linux, root and bubblewrap
+uv run pytest --asyncio-debug -m "e2e and sandbox"  # Linux, root and bubblewrap
 uv run pytest -m "e2e and live and not hosted"     # HUD_API_KEY; spends credits
 uv run pytest -m "e2e and hosted"                  # deploys and runs on the HUD platform
 uv run pytest -m "e2e and modal"                   # a Modal account

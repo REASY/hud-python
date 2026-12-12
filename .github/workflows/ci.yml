@@ -54,6 +54,12 @@ jobs:
         run: |
           uv run --locked ruff format . --check
           uv run --locked ruff check .
+      - name: Review cancellation in checkpoint agents and inference sessions
+        continue-on-error: true
+        run: |
+          uvx --python 3.12 flake8-async@26.8.1 --asyncio --enable ASYNC103,ASYNC104,ASYNC120 \
+            hud/agents/cli.py hud/agents/codex/checkpoint.py hud/agents/claude/cli/*.py \
+            hud/environment/inference.py hud/environment/server.py
 
   lint-ty:
     runs-on: ubuntu-latest
@@ -131,7 +137,7 @@ jobs:
           python:3.12-bookworm
           sh -c 'apt-get update -qq && apt-get install -y -qq bubblewrap openssh-client busybox-static >/dev/null
           && pip install -q "uv>=0.12.2"
-          && uv run --locked --all-extras pytest -m "e2e and sandbox" -n 4 --timeout 600'
+          && uv run --locked --all-extras pytest --asyncio-debug -m "e2e and sandbox" -n 4 --timeout 600'
 
   cookbooks:
     name: Cookbooks
