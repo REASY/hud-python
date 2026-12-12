@@ -319,6 +319,15 @@ StopReason: TypeAlias = Literal["done", "max_steps", "length", "timeout", "malfo
 StopCondition: TypeAlias = Literal["length", "malformed_tool_call"]
 
 
+class TraceFailure(BaseModel):
+    """Public failure detail supplied by the runtime when a rollout could not be graded."""
+
+    model_config = ConfigDict(frozen=True)
+    code: str
+    source: Literal["platform", "provider", "user"]
+    public_message: str
+
+
 class Trace(BaseModel):
     """The record of one evaluation: its ordered steps, the agent's answer and the grade.
 
@@ -331,6 +340,7 @@ class Trace(BaseModel):
     stop_reason: StopReason | None = None
     content: str | None = Field(default=None)
     grade: Grade = Field(default_factory=Grade.ungraded)
+    runtime_failure: TraceFailure | None = None
 
     # Metadata with no structured home, such as provider session info.
     extra: JsonObject = Field(default_factory=dict)
@@ -352,6 +362,23 @@ class Trace(BaseModel):
     @property
     def reward(self) -> float:
         return self.grade.reward
+
+    def exit_payload(self) -> JsonObject:
+        """Return the terminal outcome for reporting or redelivery under this trace ID."""
+        failure = self.runtime_failure
+        outcome: JsonObject = {
+            "status": self.status or "completed",
+            "reward": None if failure is not None else self.reward,
+            "error": self.error if self.is_error else None,
+            "evaluation_result": None
+            if self.grade == Grade.ungraded()
+            else self.grade.to_summary(),
+            "stop_reason": self.stop_reason,
+            "metadata": self.extra or None,
+        }
+        if failure is not None:
+            outcome.update(error_code=failure.code, error_source=failure.source)
+        return outcome
 
     @property
     def evaluation(self) -> dict[str, Any]:
@@ -385,7 +412,9 @@ class Trace(BaseModel):
 
     @property
     def error(self) -> str | None:
-        """The most recent step error."""
+        """The public runtime failure or the most recent step error."""
+        if self.runtime_failure is not None:
+            return self.runtime_failure.public_message
         return self.final(lambda step: step.error)
 
     @property

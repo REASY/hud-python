@@ -286,9 +286,8 @@ async with Shared(DockerRuntime("hud-isaac-env"), width=8) as rt:
 
 ## Run on your own infra
 
-A **runtime is just a function**: given a task, start a container somewhere and yield its
-control-channel URL. That one function is the whole integration surface for any provider - Modal, E2B,
-Runloop, your own Kubernetes:
+A **runtime provider** is a callable that takes a task, starts its environment and yields the
+control-channel URL. This works for Modal, E2B, Runloop and your own Kubernetes cluster.
 
 ```python run.py
 from contextlib import asynccontextmanager
@@ -312,6 +311,21 @@ whoever provisioned the host owns teardown.
 
 Placement can also vary per task: a runtime is called once per rollout with the task row being placed,
 so one callable can route heavier rows to heavier hosts.
+
+A provider can implement `rollout_failure(trace_id)` to classify a placement failure that prevented
+grading. Return the first confirmed failure for that trace, or `None`. The failure exposes a
+provider-defined `code`, a `source` of `user`, `provider`, or `platform`, and a `public_message`
+safe to display to the person running the task. The SDK reads this synchronously at exit, including
+when a rollout deadline expires while the provider is still cleaning up.
+
+A provider that supervises final cleanup implements `rollout_graded(trace_id, outcome)`.
+The SDK calls it synchronously when it accepts a valid final grade, including zero. For a task
+with a verifier, only the verifier supplies that grade. A valid grading reply received while
+cancellation or a timeout is being handled still counts. The provider can retain the outcome for
+redelivery under the same trace ID even if the awaiting caller is cancelled. The provider reports
+cleanup failures separately. If the rollout ends without a valid final grade, the SDK includes
+the provider's failure classification in the ungraded exit. `trace.exit_payload()` returns the
+terminal report for a completed call.
 
 The [Daytona cookbook](/v6/cookbooks/daytona) is a complete provider in one file: it builds a
 snapshot from the environment's Dockerfile, creates a sandbox per rollout, reaches the control channel

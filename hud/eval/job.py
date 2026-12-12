@@ -8,7 +8,6 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from hud.graders.base import Grade
 from hud.settings import settings
 from hud.telemetry.exporter import export
 from hud.telemetry.span import TRACE_SCHEMA
@@ -115,16 +114,7 @@ async def trace_exit(
     assert trace.trace_id is not None
     # A step error the agent recovered from isn't a trace error.
     error = trace.error if trace.is_error else None
-    outcome: JsonObject = {
-        "status": trace.status or "completed",
-        "reward": trace.reward,
-        "error": error,
-        "evaluation_result": (
-            None if trace.grade == Grade.ungraded() else trace.grade.to_summary()
-        ),
-        "stop_reason": trace.stop_reason,
-        "metadata": trace.extra or None,
-    }
+    outcome = trace.exit_payload()
     root: JsonObject = {
         "job_id": trace.job_id,
         "group_id": trace.group_id,

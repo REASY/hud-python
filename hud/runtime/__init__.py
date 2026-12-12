@@ -2,9 +2,12 @@
 
 from .compose import ComposeProject, DockerBindMount
 from .core import (
+    FailureReportingProvider,
+    GradedRolloutProvider,
     Provider,
     Runtime,
     RuntimeConfig,
+    RuntimeFailure,
     RuntimeGPU,
     RuntimeLimits,
     RuntimeResources,
@@ -22,6 +25,8 @@ __all__ = [
     "DockerBindMount",
     "DockerEndpoint",
     "DockerRuntime",
+    "FailureReportingProvider",
+    "GradedRolloutProvider",
     "HUDRuntime",
     "HostedRuntime",
     "LocalRuntime",
@@ -30,6 +35,7 @@ __all__ = [
     "Provider",
     "Runtime",
     "RuntimeConfig",
+    "RuntimeFailure",
     "RuntimeGPU",
     "RuntimeLimits",
     "RuntimeResources",

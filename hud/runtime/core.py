@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from hud.eval.task import Task
+    from hud.utils.serialization import JsonObject
 
 
 class RuntimeGPU(BaseModel):
@@ -134,6 +135,33 @@ class Provider(Protocol):
     """Places a task: an async context manager yielding a connectable ``Runtime`` for its scope."""
 
     def __call__(self, task: Task, /) -> AbstractAsyncContextManager[Runtime]: ...
+
+
+class RuntimeFailure(Protocol):
+    """A provider's public classification of a failure which prevented grading."""
+
+    @property
+    def code(self) -> str: ...
+
+    @property
+    def source(self) -> str: ...
+
+    @property
+    def public_message(self) -> str: ...
+
+
+@runtime_checkable
+class FailureReportingProvider(Protocol):
+    """Provides the first confirmed placement failure under the rollout's trace ID."""
+
+    def rollout_failure(self, trace_id: str, /) -> RuntimeFailure | None: ...
+
+
+@runtime_checkable
+class GradedRolloutProvider(Protocol):
+    """Receives the graded exit for redelivery and takes ownership of final cleanup."""
+
+    def rollout_graded(self, trace_id: str, outcome: JsonObject, /) -> None: ...
 
 
 @runtime_checkable

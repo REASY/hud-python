@@ -18,7 +18,7 @@ from hud.agents.types import AgentConfig
 from hud.capabilities.connection import Connection
 from hud.clients.client import HudProtocolError, connect
 from hud.graders.base import Grade, grade_problems
-from hud.runtime.core import resolve_runtime_config
+from hud.runtime.core import FailureReportingProvider, GradedRolloutProvider, resolve_runtime_config
 from hud.settings import settings
 from hud.telemetry.context import (
     get_current_trace_id,
@@ -28,7 +28,7 @@ from hud.telemetry.context import (
 )
 from hud.telemetry.exporter import export
 from hud.telemetry.span import normalize_trace_id
-from hud.types import PromptMessage, Step, TaskCall, TextContent, Trace
+from hud.types import PromptMessage, Step, TaskCall, TextContent, Trace, TraceFailure
 from hud.utils.deprecation import warn_deprecated
 from hud.utils.gateway import routes_to_gateway
 from hud.utils.time import now_iso
@@ -249,12 +249,14 @@ class Run:
         best_effort_grade: bool = False,
         runtime_config: RuntimeConfig | None = None,
         connections: Sequence[Connection] = (),
+        on_grade: Callable[[Grade, BaseException | None], None] | None = None,
     ) -> None:
         self._client = client
         self._session_id = client.manifest.session_id if client and client.manifest else None
         self._task_id = task_id
         self._args = args
         self._best_effort_grade = best_effort_grade
+        self._on_grade = on_grade
         self.runtime_config = runtime_config
         self.connections = {connection.name: connection for connection in connections}
         self.prompt: str | list[Any] | None = None
@@ -407,6 +409,8 @@ class Run:
         )
         if self.trace.status is None:
             self.trace.status = "completed"
+        if self._on_grade is not None:
+            self._on_grade(grade, exc)
         return False
 
 
@@ -533,6 +537,29 @@ async def rollout(
         cancellation: asyncio.CancelledError | None = None
         _phase = "provisioning"
         rollout_expired = False
+        accepted: Trace | None = None
+        accepting_grades = True
+        supervisor = runtime if isinstance(runtime, GradedRolloutProvider) else None
+        reporter = runtime if isinstance(runtime, FailureReportingProvider) else None
+
+        def runtime_failure() -> TraceFailure | None:
+            failure = reporter.rollout_failure(trace_id) if reporter is not None else None
+            if failure is None:
+                return None
+            return TraceFailure.model_validate(failure, from_attributes=True)
+
+        def accept_grade(grade: Grade, prior_error: BaseException | None = None) -> None:
+            nonlocal accepted
+            if not accepting_grades or grade.is_error or run is None:
+                return
+            if supervisor is None and reporter is None:
+                return
+            if prior_error is not None:
+                detail = "".join(traceback.format_exception_only(prior_error)).strip()
+                run.record(Step(source="system", error=f"[{_phase}] {detail}"))
+            accepted = run.trace.model_copy(deep=True)
+            if supervisor is not None:
+                supervisor.rollout_graded(trace_id, accepted.exit_payload())
 
         client: HudClient | None = None
 
@@ -576,6 +603,7 @@ async def rollout(
                         task.id,
                         task.args,
                         best_effort_grade=task.verifier is not None,
+                        on_grade=accept_grade if verifier is None else None,
                         runtime_config=addr.config or actor_runtime_config,
                         connections=bound,
                     )
@@ -620,9 +648,12 @@ async def rollout(
                         # The verifier is authoritative: no actor grade survives its failure.
                         live.trace.grade = Grade.ungraded()
                     if shared_verifier:
+                        if rollout_expired:
+                            return
                         assert verifier is not None
                         _phase = "verifying"
                         await _verify(live, actor_client, verifier, actor_result)
+                        accept_grade(live.trace.grade)
                         _phase = "cleanup"
                         return
 
@@ -654,6 +685,7 @@ async def rollout(
                     client = verifier_client
                     _phase = "verifying"
                     await _verify(live, verifier_client, verifier, actor_result)
+                    accept_grade(live.trace.grade)
                 _phase = "cleanup"
 
         driver = asyncio.create_task(_drive())
@@ -665,37 +697,42 @@ async def rollout(
             else:
                 rollout_expired = True
                 phase = _phase
-                if run is not None:
-                    run.trace.stop_reason = "timeout"
-                if client is not None:
+                if accepted is None and client is not None:
                     await client.abandon_task()
                 if phase not in {"actor cleanup", "cleanup"}:
                     driver.cancel()
                 driver.add_done_callback(_consume_task_result)
-                detail = f"rollout timed out after {rollout_timeout:g}s during {phase}"
-                logger.warning(detail)
-                if run is None:
-                    failed = Trace.failed(detail)
-                    failed.stop_reason = "timeout"
-                else:
-                    run.trace.status = "error"
-                    run.record(Step(source="system", error=detail))
-                    run.trace.stop_reason = "timeout"
+                if accepted is None:
+                    detail = f"rollout timed out after {rollout_timeout:g}s during {phase}"
+                    logger.warning(detail)
+                    if run is None:
+                        failed = Trace.failed(detail)
+                        failed.stop_reason = "timeout"
+                    else:
+                        run.trace.status = "error"
+                        run.record(Step(source="system", error=detail))
+                        run.trace.stop_reason = "timeout"
         except asyncio.CancelledError as cancel:
-            if client is not None:
+            rollout_expired = True
+            if accepted is None and client is not None:
                 await client.abandon_task()
-            driver.cancel()
+            if accepted is None or _phase not in {"actor cleanup", "cleanup"}:
+                driver.cancel()
             driver.add_done_callback(_consume_task_result)
             cancellation = cancel
             if run is None:
                 failed = Trace.failed(f"[{_phase}] cancelled")
                 failed.status = "cancelled"
-            else:
+            elif accepted is None:
                 run.trace.status = "cancelled"
         except Exception as exc:
             # Unlike str(exc), this keeps the __notes__ providers attach (e.g. env output).
             detail = "".join(traceback.format_exception_only(exc)).strip()
-            if run is None:
+            if accepted is not None:
+                logger.debug(
+                    "Graded rollout %s finished cleanup with %s", trace_id, type(exc).__name__
+                )
+            elif run is None:
                 # No run exists yet, so this log is the only place the traceback survives.
                 logger.warning(
                     "rollout failed before launch (%s): %s", _phase, detail, exc_info=True
@@ -705,12 +742,20 @@ async def rollout(
                 logger.warning("rollout failed mid-run (%s): %s", _phase, detail)
                 run.trace.status = "error"
                 run.record(Step(source="system", error=f"[{_phase}] {detail}"))
-        if run is not None:
+        accepting_grades = False
+        if accepted is not None:
+            trace = accepted
+        elif run is not None:
             run.connections.clear()
-            trace = run.trace
+            trace = run.trace if driver.done() else run.trace.model_copy(deep=True)
         else:
             assert failed is not None
             trace = failed
+        if accepted is None and cancellation is None:
+            trace.runtime_failure = runtime_failure()
+        if trace.runtime_failure is not None:
+            trace.status = "error"
+            trace.grade = Grade.ungraded()
         trace.trace_id = trace_id
         trace.job_id = job_id
         trace.group_id = group_id
