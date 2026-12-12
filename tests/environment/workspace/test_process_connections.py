@@ -714,7 +714,7 @@ except TimeoutError:
 
 @pytest.mark.e2e
 @pytest.mark.sandbox(rootless=True)
-@pytest.mark.parametrize("ending", ["cancel", "disconnect"])
+@pytest.mark.parametrize("ending", ["cancel", "disconnect", "caller", "poll"])
 async def test_cancel_during_inference_submission(tmp_path: Path, ending: str) -> None:
     """Cancellation releases both sockets before the host accepts the request."""
     env = echo_env()
@@ -744,7 +744,14 @@ async def test_cancel_during_inference_submission(tmp_path: Path, ending: str) -
 import http.client
 client = http.client.HTTPConnection({binding.host!r})
 client.request("POST", "/v1/chat/completions", b"{{}}")
-client.getresponse()
+if {ending!r}=="caller":
+    import time
+    from pathlib import Path
+    client.close()
+    Path("closed").touch()
+    time.sleep(10)
+else:
+    client.getresponse()
 """)
         async with LocalRuntime(env)(ECHO) as runtime:
             async with connect(runtime) as client:
@@ -755,6 +762,18 @@ client.getresponse()
                 process = client.inference_process
                 identifier = await process.start(command)
                 await submitted.wait()
+                if ending == "caller":
+                    await eventually((tmp_path / "root" / "closed").exists)
+                    with pytest.raises(HudProtocolError, match="disconnected"):
+                        await asyncio.wait_for(process.wait(identifier), 2)
+                    await asyncio.wait_for(closed.wait(), 2)
+                    await process.cancel(identifier)
+                    return
+                if ending == "poll":
+                    waiting = asyncio.create_task(process.wait(identifier))
+                    await asyncio.sleep(0)
+                    await client.close()
+                    await asyncio.gather(waiting, return_exceptions=True)
                 if ending == "cancel":
                     await process.cancel(identifier)
                     await asyncio.wait_for(closed.wait(), 2)
@@ -797,3 +816,45 @@ async def test_inference_process_reports_status_and_bounded_output(tmp_path: Pat
             assert exit_result.stdout == exit_result.stderr == bytes(1048576)
             assert grants == []
             assert (await client.grade({"answer": "x"}))["tag"] == "a"
+
+
+@pytest.mark.e2e
+@pytest.mark.sandbox(rootless=True)
+async def test_disconnected_followup_never_reaches_origin(tmp_path: Path) -> None:
+    """A client that left the queue cannot spend another inference attempt."""
+    env = echo_env()
+    root = tmp_path / "root"
+    env.workspace(root, network=False, require_isolation=True)
+    with upstream() as (port, grants):
+        binding = Connection(
+            "inference", "ssh", f"http://127.0.0.1:{port}", {"Authorization": "first"}
+        )
+        command = python(f"""
+import http.client, time
+from pathlib import Path
+client=http.client.HTTPConnection({binding.host!r},timeout=10)
+client.request("POST","/v1/chat/completions",b"{{}}")
+client.getresponse().read()
+client.request("POST","/v1/chat/completions",b"{{}}")
+client.close()
+Path("gone").touch()
+time.sleep(10)
+""")
+        async with (
+            asyncio.timeout(25),
+            LocalRuntime(env)(ECHO) as runtime,
+            connect(runtime) as client,
+        ):
+            await client.bind([binding])
+            await client.start_task("echo", {"tag": "a"})
+            process = client.inference_process
+            identifier = await process.start(command)
+            cursor = await process.wait(identifier)
+            assert isinstance(cursor, InferenceWait)
+            await process.deliver(cursor, status=200, body=b"{}")
+            await eventually((root / "gone").exists)
+            await process.advance(cursor)
+            with pytest.raises(HudProtocolError, match="disconnected"):
+                await process.wait(identifier)
+            await process.cancel(identifier)
+            assert grants == ["first"]
