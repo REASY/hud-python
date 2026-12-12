@@ -114,7 +114,8 @@ The rollout owner grades the logical run once.
 
 A user turn may include multiple inference requests and tool calls. A checkpoint becomes
 available after the turn finishes successfully. Quiescing ends Codex-owned interactive
-terminals. An explicit RPC rejection, a failed turn and an interrupted turn are distinct
+terminals. The SDK bounds the terminal inventory, cleanup and SSH exit checks together.
+A timeout leaves the outcome unknown. An explicit RPC rejection, a failed turn and an interrupted turn are distinct
 errors. `CodexOutcomeUnknown` means the caller could not establish the outcome. Replaying
 an input can repeat its tool effects. If the cleanup acknowledgement is lost but the SDK
 independently verified an empty terminal list and clean exit, `CodexCleanExitUnacknowledged`

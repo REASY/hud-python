@@ -13,6 +13,7 @@ import asyncssh
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hud.agents.cli import PROCESS_CLOSE_TIMEOUT_S
+from hud.utils.time import now_iso
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -126,10 +127,11 @@ class _ActiveTurn:
     previous_id: str | None
     turn_id: str | None = None
     acknowledged_id: str | None = None
-    open_items: set[str] = field(default_factory=set[str])
+    started_at: str = field(default_factory=now_iso)
+    open_items: dict[str, str] = field(default_factory=dict[str, str])
     completed_items: set[str] = field(default_factory=set[str])
 
-    early_items: list[_Item] = field(default_factory=list[_Item])
+    early_items: list[tuple[_Item, str, str]] = field(default_factory=list[tuple[_Item, str, str]])
     early_bytes: int = 0
 
     def observe(self, turn_id: str) -> None:
@@ -170,7 +172,7 @@ class CodexThread:
         process: asyncssh.SSHClientProcess[bytes],
         run: Run,
         home: str,
-        record_item: Callable[[dict[str, Any]], None],
+        record_item: Callable[[dict[str, Any], str, str], None],
     ) -> None:
         self._process = process
         self._run = run
@@ -196,7 +198,7 @@ class CodexThread:
         argv: list[str],
         environment: dict[str, str],
         checkpoint: CodexContinuation | None,
-        record_item: Callable[[dict[str, Any]], None],
+        record_item: Callable[[dict[str, Any], str, str], None],
     ) -> Self:
         """Launch and initialize the guarded process on an authorized connection."""
         if checkpoint is not None and len(run.trace.steps) != checkpoint.event_position:
@@ -329,45 +331,51 @@ class CodexThread:
         if self.checkpoint is None:
             raise CodexThreadError("Codex quiesce requires an acknowledged successful turn")
         self._phase = "checking"
+        lost_ack: _PeerEof | None = None
         try:
-            page = await self._rpc(
-                "thread/backgroundTerminals/list", {"threadId": self._thread_id, "limit": 1}
-            )
-            terminals = _Terminals.model_validate(page)
-        except CodexRequestRejected:
-            self._phase = "idle"
-            raise
-        except ValidationError as exc:
-            self._phase = "failed"
-            raise CodexThreadError("Codex returned a malformed terminal inventory") from exc
-        self._phase = "cleaning"
-        try:
-            await self._rpc("thread/backgroundTerminals/clean", {"threadId": self._thread_id})
-            self._phase = "closing"
-            self._process.stdin.write_eof()
-            await asyncio.gather(self._reader, self._stderr, self._process.wait_closed())
-            if self._process.returncode != 0:
-                raise CodexThreadError("Codex did not exit cleanly after terminal cleanup")
-            self._phase = "closed"
-        except _PeerEof as exc:
-            self._phase = "failed"
-            if not terminals.data and terminals.nextCursor is None:
+            async with asyncio.timeout(PROCESS_CLOSE_TIMEOUT_S):
+                page = await self._rpc(
+                    "thread/backgroundTerminals/list", {"threadId": self._thread_id, "limit": 1}
+                )
+                terminals = _Terminals.model_validate(page)
+                self._phase = "cleaning"
                 try:
-                    self._process.stdin.write_eof()
-                    await asyncio.gather(self._stderr, self._process.wait_closed())
-                except (OSError, asyncssh.Error) as closing_error:
-                    raise CodexOutcomeUnknown(
-                        "Codex exit could not be verified after lost cleanup"
-                    ) from closing_error
-                if self._process.returncode == 0:
-                    self._phase = "closed"
-                    raise CodexCleanExitUnacknowledged(
-                        "Codex exited without terminals but its cleanup reply was lost"
-                    ) from exc
-            raise CodexOutcomeUnknown("Codex terminal cleanup and exit were not confirmed") from exc
-        except (OSError, asyncssh.Error, CodexThreadError) as exc:
+                    await self._rpc(
+                        "thread/backgroundTerminals/clean", {"threadId": self._thread_id}
+                    )
+                except _PeerEof as exc:
+                    if terminals.data or terminals.nextCursor is not None:
+                        raise
+                    lost_ack = exc
+                self._phase = "closing"
+                self._process.stdin.write_eof()
+                if lost_ack is None:
+                    await self._reader
+                await self._stderr
+                await self._process.wait_closed()
+                if self._process.returncode != 0:
+                    raise CodexThreadError("Codex did not exit cleanly after terminal cleanup")
+        except asyncio.CancelledError:
             self._phase = "failed"
-            raise CodexOutcomeUnknown("Codex terminal cleanup and exit were not confirmed") from exc
+            raise
+        except (OSError, asyncssh.Error, CodexThreadError, ValidationError) as exc:
+            if self._phase == "checking" and isinstance(exc, CodexRequestRejected):
+                self._phase = "idle"
+                raise
+            stage = (
+                "terminal inventory" if self._phase == "checking" else "terminal cleanup and exit"
+            )
+            self._phase = "failed"
+            failure = CodexOutcomeUnknown(f"Could not confirm Codex {stage}")
+            if lost_ack is not None:
+                failure.cleanup_failure = exc
+                raise failure from lost_ack
+            raise failure from exc
+        self._phase = "closed"
+        if lost_ack is not None:
+            raise CodexCleanExitUnacknowledged(
+                "Codex exited without terminals but its cleanup reply was lost"
+            ) from lost_ack
 
     async def aclose(self) -> None:
         """Release the SSH process and both stream readers after completion or interruption."""
@@ -456,8 +464,8 @@ class CodexThread:
                     ack = _Turn.model_validate(frame["result"].get("turn"))
                     self._turn.observe(ack.id)
                     self._turn.acknowledged_id = ack.id
-                    for item in self._turn.early_items:
-                        self._record_item(item)
+                    for item, started_at, ended_at in self._turn.early_items:
+                        self._record_item(item, started_at, ended_at)
                     self._turn.early_items.clear()
                 self._reply.set_result(frame["result"])
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
@@ -477,7 +485,9 @@ class CodexThread:
             event = _TurnEvent.model_validate(params)
             self._match_thread(event.threadId)
             active.observe(event.turn.id)
-            if method == "turn/completed":
+            if method == "turn/started":
+                active.started_at = now_iso()
+            else:
                 active.done.set_result(event.turn)
             return
         item_event = _ItemEvent.model_validate(params)
@@ -486,22 +496,23 @@ class CodexThread:
         item = item_event.item
         if item.id in active.completed_items:
             raise CodexThreadError("Codex repeated an already completed item")
+        received_at = now_iso()
         if method == "item/started":
-            active.open_items.add(item.id)
+            active.open_items.setdefault(item.id, received_at)
         else:
-            active.open_items.discard(item.id)
+            started_at = active.open_items.pop(item.id, active.started_at)
             active.completed_items.add(item.id)
             if active.acknowledged_id is not None:
-                self._record_item(item)
+                self._record_item(item, started_at, received_at)
             else:
                 active.early_bytes += len(item.model_dump_json().encode())
                 if active.early_bytes > _FRAME_LIMIT:
                     raise CodexOutcomeUnknown("Too many unacknowledged Codex item bytes")
-                active.early_items.append(item)
+                active.early_items.append((item, started_at, received_at))
 
-    def _record_item(self, item: _Item) -> None:
+    def _record_item(self, item: _Item, started_at: str, ended_at: str) -> None:
         try:
-            self._record_step(item.model_dump())
+            self._record_step(item.model_dump(), started_at, ended_at)
         except Exception as exc:
             # Provider items and validation inputs can contain private user data.
             raise CodexThreadError(

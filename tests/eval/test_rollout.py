@@ -28,7 +28,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-async def test_guest_session_resume_keeps_the_task_and_forks_its_recorded_prefix() -> None:
+@pytest.mark.parametrize("best_effort", [False, True])
+async def test_guest_session_resume_keeps_the_task_and_forks_its_recorded_prefix(
+    best_effort: bool,
+) -> None:
     env = Environment("checkpoint")
     calls: list[str] = []
 
@@ -42,7 +45,8 @@ async def test_guest_session_resume_keeps_the_task_and_forks_its_recorded_prefix
     task = score()
     async with LocalRuntime(env)(task) as endpoint:
         async with connect(endpoint) as original:
-            run = Run(original, task.id, task.args)
+            run = Run(original, task.id, task.args, best_effort_grade=best_effort)
+            assert run.best_effort_grade is best_effort
             assert not run.checkpoint_ready
             with pytest.raises(ValueError, match="active task"):
                 run.checkpoint()
@@ -65,6 +69,7 @@ async def test_guest_session_resume_keeps_the_task_and_forks_its_recorded_prefix
             run.reattach(restored)
             left = prefix.fork(restored, trace_id="left")
             right = prefix.fork(restored, trace_id="right")
+            assert left.best_effort_grade is best_effort
             left.trace.steps[0].extra["branch"] = "left"
             assert [step.source for step in right.trace.steps] == ["task", "user"]
             assert "branch" not in right.trace.steps[0].extra

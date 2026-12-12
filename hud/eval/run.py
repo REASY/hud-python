@@ -270,6 +270,11 @@ class Run:
         return self._client
 
     @property
+    def best_effort_grade(self) -> bool:
+        """Whether a grading request failure can produce a locally constructed error grade."""
+        return self._best_effort_grade
+
+    @property
     def task_id(self) -> str:
         return self._task_id
 

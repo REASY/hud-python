@@ -21,6 +21,7 @@ client for manual driving; after the block, `run.trace` holds the graded trace.
 
 | Member | Type | Description |
 |--------|------|-------------|
+| `run.best_effort_grade` | `bool` | Whether a normally completed run converts a grading request failure into a local error grade. Drivers that require a confirmed grade use the default `False`. |
 | `run.prompt` | `str \| list \| None` | The task's opening prompt as `tasks.start` returned it (text, or chat-style message list). |
 | `run.prompt_messages` | `list[PromptMessage]` | The prompt as normalized user/assistant turns - what agents consume. |
 | `run.prompt_text` | `str` | The prompt flattened to plain text, for string-only backends. |

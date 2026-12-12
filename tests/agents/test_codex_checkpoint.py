@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import traceback
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -189,7 +190,7 @@ async def test_packaged_codex_requires_experimental_client_for_terminal_cleanup(
 
 
 _FAULT_SERVER = """
-import json, os, pathlib, stat, sys
+import json, os, pathlib, stat, sys, time
 
 mode = pathlib.Path("mode").read_text()
 def send(msg):
@@ -241,6 +242,10 @@ for line in sys.stdin:
         if mode == "repeat-input":
             item = {"id":"item","type":"userMessage","content":msg["params"]["input"]}
         note("item/started", {"turnId":turn_id, "item":item})
+        if mode == "early-item-timing":
+            inside = {**item, "id":"nested"}
+            note("item/started", {"turnId":turn_id,"item":inside})
+            note("item/completed", {"turnId":turn_id,"item":inside})
         if mode.startswith("early-item"):
             note("item/completed", {"turnId":turn_id,"item":item})
             if mode == "early-item-lost":
@@ -258,14 +263,24 @@ for line in sys.stdin:
         terminal = {"id":"mismatch" if mode=="bad-turn" else turn_id, "status":status}
         note("turn/completed", {"turn":terminal, "threadId":"x" if mode=="bad-thread" else "s"})
     elif method == "thread/backgroundTerminals/list":
+        if mode == "inventory-eof":
+            break
+        if mode == "inventory-bad-id":
+            req += 1
         if mode == "inventory-refused":
             send({"id":req, "error":{"code":-32602, "message":"private"}})
             continue
         reply({"data":[{"processId":"7"}] if mode=="lost-clean" else [],"nextCursor":None})
     elif method == "thread/backgroundTerminals/clean":
+        pathlib.Path("cleanup-requested").touch()
         if mode in ("lost-clean","empty-lost-clean"):
             break
         reply({})
+        if mode == "exit-stalled":
+            assert sys.stdin.readline() == ""
+            pathlib.Path("input-closed").touch()
+            time.sleep(20)
+            break
 """
 
 
@@ -275,6 +290,10 @@ for line in sys.stdin:
         "failed",
         "rejected",
         "inventory-refused",
+        "inventory-bad-id",
+        "inventory-eof",
+        "exit-stalled",
+        "early-item-timing",
         "reuse-turn",
         "repeat-input",
         "empty-lost-clean",
@@ -341,7 +360,34 @@ async def test_app_server_faults_do_not_replay_user_inputs(tmp_path: Path, mode:
                         await thread.turn("next")
                 assert (root / "dispatches").read_text().splitlines() == ["run once", "next"]
                 return
-            if mode == "rejected":
+            if mode == "early-item-timing":
+                dispatch = datetime.now(UTC)
+                await thread.turn("run once")
+                nested, outer = [step for step in run.trace.steps if isinstance(step, ToolStep)]
+                assert nested.started_at and nested.ended_at and outer.started_at and outer.ended_at
+                assert (
+                    dispatch
+                    <= datetime.fromisoformat(outer.started_at)
+                    <= datetime.fromisoformat(nested.started_at)
+                    <= datetime.fromisoformat(nested.ended_at)
+                    <= datetime.fromisoformat(outer.ended_at)
+                )
+                await thread.quiesce()
+            elif mode.startswith("inventory-") or mode == "exit-stalled":
+                await thread.turn("run once")
+                stage = (
+                    "terminal inventory" if mode.startswith("inventory-") else "cleanup and exit"
+                )
+                async with asyncio.timeout(10):
+                    with pytest.raises(CodexOutcomeUnknown, match=stage) as failure:
+                        await thread.quiesce()
+                if mode.startswith("inventory-"):
+                    assert not (root / "cleanup-requested").exists()
+                    assert isinstance(failure.value.__cause__, CodexThreadError)
+                else:
+                    assert (root / "input-closed").exists()
+                    assert isinstance(failure.value.__cause__, TimeoutError)
+            elif mode == "rejected":
                 with pytest.raises(CodexRequestRejected) as rejected:
                     await thread.turn("run once")
                 assert rejected.value.code == -32602

@@ -71,7 +71,10 @@ class CodexEvents:
                 item = event["item"]
                 self.item_started_at[item["id"]] = received_at
             case "item.completed":
-                self.record(event["item"], received_at)
+                item = event["item"]
+                self.record(
+                    item, self.item_started_at.pop(item["id"], self.agent_started_at), received_at
+                )
             case "turn.completed":
                 self.run.trace.extra["usage"] = event["usage"]
                 self.saw_completion = True
@@ -96,7 +99,7 @@ class CodexEvents:
         if error is not None:
             raise RuntimeError(error)
 
-    def record_server_item(self, item: dict[str, Any]) -> None:
+    def record_server_item(self, item: dict[str, Any], started_at: str, ended_at: str) -> None:
         """Record a completed app-server item using the same HUD step types as CLI execution."""
         kind = item["type"]
         if kind == "userMessage":
@@ -107,7 +110,9 @@ class CodexEvents:
             ]
             setup_prompt, self.pending_setup_prompt = self.pending_setup_prompt, None
             if messages != setup_prompt:
-                self.run.record(Step(source="user", messages=messages))
+                self.run.record(
+                    Step(source="user", messages=messages, started_at=started_at, ended_at=ended_at)
+                )
             return
         if kind == "agentMessage":
             item = {"id": item["id"], "type": "agent_message", "text": item["text"]}
@@ -143,11 +148,9 @@ class CodexEvents:
             item = {**item, "type": "mcp_tool_call", "result": result}
         elif kind == "webSearch":
             item = {**item, "type": "web_search", "action": item.get("action")}
-        self.record(item, now_iso())
+        self.record(item, started_at, ended_at)
 
-    def record(self, item: dict[str, Any], received_at: str) -> None:
-        item_id = item["id"]
-        started_at = self.item_started_at.pop(item_id, self.agent_started_at)
+    def record(self, item: dict[str, Any], started_at: str, received_at: str) -> None:
         match item["type"]:
             case "agent_message":
                 text = item["text"]
