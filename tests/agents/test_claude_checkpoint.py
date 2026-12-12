@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import shlex
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -28,7 +30,7 @@ from tests.fixtures.environments import workspace_task
 from tests.fixtures.services import Reply
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
     from tests.fixtures.services import FakeServices
 
@@ -120,6 +122,33 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None, direct: bool
     return Reply(content_type="text/event-stream", stream=stream)
 
 
+@pytest.fixture(scope="module")
+def library_mounts() -> Iterator[tuple[Mount, ...]]:
+    # /usr is read-only. Stage the mount points on disk and expose the original
+    # libraries by reference so the guest can run its provisioned Python.
+    lib = Path("/usr/local/lib")
+    with TemporaryDirectory(dir="/var/tmp") as directory:
+        root = Path(directory)
+        root.chmod(0o755)
+        target = root / "agents/claude/linux-x64/claude"
+        target.parent.mkdir(parents=True)
+        target.touch()
+        mounts = [Mount("ro", src=directory, dst=str(lib))]
+        for child in lib.iterdir():
+            if child.name == "agents":
+                continue
+            entry = root / child.name
+            if child.is_symlink():
+                entry.symlink_to(child.readlink())
+                continue
+            if child.is_dir():
+                entry.mkdir()
+            else:
+                entry.touch()
+            mounts.append(Mount("ro", src=str(child), dst=str(child)))
+        yield tuple(mounts)
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -142,7 +171,7 @@ def _reply(*blocks: str | Path | tuple[str, dict[str, str]] | None, direct: bool
     ],
 )
 async def test_guarded_claude_conversation(
-    tmp_path: Path, services: FakeServices, scenario: str
+    tmp_path: Path, services: FakeServices, scenario: str, library_mounts: tuple[Mount, ...]
 ) -> None:
     package = REAL_ENVIRONMENT.get("HUD_TEST_CLAUDE_BIN")
     if package is None:
@@ -162,6 +191,10 @@ async def test_guarded_claude_conversation(
     )
     config = ClaudeCLIConfig(model=_MODEL)
     env: dict[str, str] = {}
+    mounts = [
+        *library_mounts,
+        Mount("ro", src=package, dst="/usr/local/lib/agents/claude/linux-x64/claude"),
+    ]
     if scenario == "directory_shell":
         env = {"SHELL": str(workspace)}
     elif scenario == "unset_home":
@@ -173,6 +206,10 @@ async def test_guarded_claude_conversation(
     elif scenario == "tagged":
         initial = _reply("ready")
     elif scenario == "environment":
+        # A distro login profile can replace the provisioned PATH before the SDK sees it.
+        profile = tmp_path / "profile"
+        profile.touch()
+        mounts.append(Mount("ro", src=str(profile), dst="/etc/profile"))
         probe = workspace / "bin" / "hudprobe"
         probe.parent.mkdir()
         probe.write_text('#!/bin/sh\nprintf "%s" "$HOME" > probe-home\n')
@@ -223,14 +260,7 @@ async def test_guarded_claude_conversation(
         env=env,
         track_files=False,
         require_isolation=True,
-        mounts=(
-            Mount("tmpfs", dst="/usr/local/lib"),
-            Mount(
-                "ro",
-                src=package,
-                dst="/usr/local/lib/agents/claude/linux-x64/claude",
-            ),
-        ),
+        mounts=tuple(mounts),
     )
     agent = ClaudeCLIAgent(config)
     async with LocalRuntime(task.env)(task()) as addr, connect(addr) as client:
