@@ -17,7 +17,7 @@ from hud import Environment
 from hud.agents import Agent, ClaudeCLIAgent, CodexCLIAgent, PiAgent
 from hud.agents.types import AgentStep, ClaudeCLIConfig, PiConfig, ToolStep
 from hud.capabilities import Capability
-from hud.environment.egress import ANY_HOST
+from hud.environment.egress import ANY_HOST, Peer
 from hud.environment.workspace import usable_bwrap
 from hud.eval.run import rollout
 from hud.runtime import LocalRuntime, Shared
@@ -795,6 +795,7 @@ async def test_pi_calls_the_environments_mcp_tools_with_their_token(tmp_path: Pa
         task = workspace_task(
             tmp_path / "ws",
             env=stub.shell_env(),
+            peers=(Peer("lookup", port),),
             capabilities=(
                 Capability.mcp(
                     name="lookup", url=f"http://127.0.0.1:{port}/mcp", auth_token="mcp-token"
