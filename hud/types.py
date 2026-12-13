@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import uuid
+from copy import deepcopy
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias
 
@@ -374,7 +375,7 @@ class Trace(BaseModel):
             if self.grade == Grade.ungraded()
             else self.grade.to_summary(),
             "stop_reason": self.stop_reason,
-            "metadata": self.extra or None,
+            "metadata": deepcopy(self.extra) if self.extra else None,
         }
         if failure is not None:
             outcome.update(error_code=failure.code, error_source=failure.source)
