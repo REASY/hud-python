@@ -24,7 +24,7 @@ from hud.runtime import LocalRuntime, Shared
 from hud.telemetry.context import get_mcp_trace_id
 from hud.types import AgentType
 from hud.utils.exceptions import HudDeprecationWarning
-from tests.conftest import SANDBOX
+from tests.conftest import SANDBOX, eventually
 from tests.fixtures import clis
 from tests.fixtures.asgi import mcp_server, serve_asgi
 from tests.fixtures.environments import workspace_task
@@ -88,16 +88,18 @@ async def test_one_agent_drives_concurrent_rollouts_each_with_its_own_cli(
 
 
 @EVERY_CLI
+@BACKINGS
 async def test_the_agent_timeout_ends_the_run_and_the_cli_while_the_workspace_lives_on(
-    agent_type: str, cli: str, tmp_path: Path
+    agent_type: str, cli: str, tmp_path: Path, backing: dict[str, Any]
 ) -> None:
     """A pooled workspace outlives the run, so only the agent can end the CLI it started."""
     kind = AgentType(agent_type).cls
     stub = clis.Stub(tmp_path / "ws" / ".stub", cli, stdout=clis.answer(cli, "done"))
     stub.install()
     started = time.monotonic()
-    task = workspace_task(tmp_path / "ws", env=stub.shell_env())
+    task = workspace_task(tmp_path / "ws", env=stub.shell_env(), **backing)
     await task().run(kind())
+    assert await asyncio.to_thread(stub.exited)
     # One second plus twice a measured full run, so the hung CLI has started before the
     # timeout lands.
     timeout = 1.0 + 2 * (time.monotonic() - started)
@@ -108,7 +110,7 @@ async def test_the_agent_timeout_ends_the_run_and_the_cli_while_the_workspace_li
         hang=True,
     )
     hung.install()
-    task = workspace_task(tmp_path / "ws", env=hung.shell_env())
+    task = workspace_task(tmp_path / "ws", env=hung.shell_env(), **backing)
 
     async with Shared(LocalRuntime(task.env), width=1) as pool:
         trace = await rollout(
@@ -116,10 +118,8 @@ async def test_the_agent_timeout_ends_the_run_and_the_cli_while_the_workspace_li
             kind(kind.config_cls(timeout_seconds=timeout)),
             runtime=pool,
         )
-        (capture,) = hung.captures()
-        exited = clis.process_exited(capture["pid"])
-
-    assert (trace.status, trace.stop_reason, exited) == ("error", "timeout", True)
+        assert (trace.status, trace.stop_reason) == ("error", "timeout")
+        await eventually(lambda: asyncio.to_thread(hung.exited))
 
 
 WRITE = clis.claude_assistant(
@@ -602,6 +602,7 @@ async def test_each_item_codex_ran_lands_on_the_trace_as_a_tool_step(
         (
             clis.jsonl(
                 clis.CODEX_STARTED,
+                {"type": "turn.started"},
                 {"type": "error", "message": "Reconnecting after stream EOF"},
                 clis.codex_item("agent_message", "message-1", text="Recovered."),
                 clis.CODEX_COMPLETED,
@@ -611,6 +612,13 @@ async def test_each_item_codex_ran_lands_on_the_trace_as_a_tool_step(
             "Recovered.",
             None,
         ),
+        (
+            clis.jsonl({"type": "turn.started"}, clis.CODEX_COMPLETED, {"type": "turn.started"}),
+            "",
+            0,
+            None,
+            "codex CLI exited without a turn.completed event",
+        ),
     ],
     ids=[
         "a-failed-turn",
@@ -618,6 +626,7 @@ async def test_each_item_codex_ran_lands_on_the_trace_as_a_tool_step(
         "a-nonzero-exit-with-a-structured-error",
         "a-zero-exit-without-turn-completed",
         "a-successful-turn-after-reconnect",
+        "an-interrupted-turn-after-a-successful-one",
     ],
 )
 async def test_how_codex_exits_decides_how_the_run_ends(
@@ -768,7 +777,11 @@ async def test_pi_records_each_model_call_with_its_token_usage(tmp_path: Path) -
     )
 
 
-async def test_pi_calls_the_environments_mcp_tools_with_their_token(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("agent_type", "cli"), [("pi", "pi"), ("codex_cli", "codex")])
+@BACKINGS
+async def test_the_cli_calls_the_environments_mcp_tools_with_a_token_kept_out_of_its_argv(
+    agent_type: str, cli: str, tmp_path: Path, backing: dict[str, Any]
+) -> None:
     server = FastMCP(name="lookup")
 
     @server.tool
@@ -785,8 +798,8 @@ async def test_pi_calls_the_environments_mcp_tools_with_their_token(tmp_path: Pa
     inner = server.http_app(path="/mcp")
     stub = clis.Stub(
         tmp_path / "ws" / ".stub",
-        "pi",
-        stdout=clis.answer("pi", "done"),
+        cli,
+        stdout=clis.answer(cli, "done"),
         mcp=[{"name": "lookup", "tool": "lookup", "arguments": {"key": "k"}}],
     )
     stub.install()
@@ -796,16 +809,17 @@ async def test_pi_calls_the_environments_mcp_tools_with_their_token(tmp_path: Pa
             tmp_path / "ws",
             env=stub.shell_env(),
             peers=(Peer("lookup", port),),
+            **backing,
             capabilities=(
                 Capability.mcp(
                     name="lookup", url=f"http://127.0.0.1:{port}/mcp", auth_token="mcp-token"
                 ),
             ),
         )
-        (trace,) = (await task().run(PiAgent())).traces
+        (trace,) = (await task().run(AgentType(agent_type).cls())).traces
 
+    assert trace.status == "completed", trace.error
     (capture,) = stub.captures()
-    assert trace.status == "completed"
     assert capture["mcp"] == [["value of k"]]
     assert set(seen) == {"Bearer mcp-token"}
     assert "mcp-token" not in str(capture["argv"])
