@@ -31,6 +31,7 @@ from hud.telemetry.span import normalize_trace_id
 from hud.types import PromptMessage, Step, TaskCall, TextContent, Trace, TraceFailure
 from hud.utils.deprecation import warn_deprecated
 from hud.utils.gateway import routes_to_gateway
+from hud.utils.process import join_cleanup
 from hud.utils.time import now_iso
 
 from .file_tracking import file_tracking_observer
@@ -451,6 +452,7 @@ async def _verify(
     client: HudClient,
     task: Task,
     actor_result: dict[str, Any],
+    require_active: Callable[[], None],
 ) -> None:
     """Run an agent-less verifier task and make its evaluation authoritative."""
     started_at = now_iso()
@@ -468,6 +470,7 @@ async def _verify(
         )
     )
 
+    require_active()
     answer: dict[str, Any] = {"answer": actor_result}
     started_at = now_iso()
     evaluation = await client.grade(answer)
@@ -564,6 +567,10 @@ async def rollout(
 
         client: HudClient | None = None
 
+        def require_active() -> None:
+            if rollout_expired:
+                raise asyncio.CancelledError
+
         async def _drive() -> None:
             nonlocal client, run, _phase
             actor_result: dict[str, Any] = {}
@@ -583,6 +590,7 @@ async def rollout(
                         raise
 
                 scope.push_async_callback(close_actor)
+                require_active()
                 addr = await actor.enter_async_context(runtime(task))
                 if (
                     verifier is not None
@@ -596,12 +604,15 @@ async def rollout(
                         type(addr).__name__,
                     )
                     shared_verifier = True
+                require_active()
                 _phase = "starting task"
                 async with connect(addr) as actor_client:
+                    require_active()
                     client = actor_client
                     bound = [*connections, *_gateway_relay(agent, actor_client, connections)]
                     if bound:
                         await actor_client.bind(bound)
+                        require_active()
                     live = Run(
                         actor_client,
                         task.id,
@@ -615,10 +626,12 @@ async def rollout(
                     live.trace.runtime = addr.url
                     async with live:
                         run = live  # set once live; earlier failures yield Trace.failed
+                        require_active()
                         _phase = "agent loop"
                         try:
                             try:
                                 async with file_tracking_observer(actor_client, trace_id):
+                                    require_active()
                                     if agent_timeout is None:
                                         await agent(run)
                                     else:
@@ -635,6 +648,7 @@ async def rollout(
                                             run.trace.stop_reason = "timeout"
                                             run.record(Step(source="system", error=detail))
                             except Exception as exc:
+                                require_active()
                                 if task.verifier is None:
                                     raise
                                 detail = "".join(traceback.format_exception_only(exc)).strip()
@@ -643,6 +657,7 @@ async def rollout(
                                 run.record(Step(source="system", error=f"[{_phase}] {detail}"))
                         finally:
                             run.connections.clear()
+                        require_active()
                         _phase = "grading"
 
                     if verifier is not None:
@@ -652,17 +667,15 @@ async def rollout(
                         # The verifier is authoritative: no actor grade survives its failure.
                         live.trace.grade = Grade.ungraded()
                     if shared_verifier:
-                        if rollout_expired:
-                            return
+                        require_active()
                         assert verifier is not None
                         _phase = "verifying"
-                        await _verify(live, actor_client, verifier, actor_result)
+                        await _verify(live, actor_client, verifier, actor_result, require_active)
                         accept_grade(live.trace.grade)
                         _phase = "cleanup"
                         return
 
-                if rollout_expired:
-                    return
+                require_active()
                 if verifier is None:
                     _phase = "actor cleanup"
                     await actor.aclose()
@@ -675,60 +688,36 @@ async def rollout(
                     _phase = "actor cleanup"
                     await actor.aclose()
                     client = None
-                    if rollout_expired:
-                        return
+                    require_active()
                     _phase = "provisioning verifier"
                     verifier_addr = await scope.enter_async_context(runtime(verifier))
+                    require_active()
                     verifier_client = await scope.enter_async_context(connect(verifier_addr))
+                    require_active()
                     if archive is not None:
                         assert verifier_client.manifest is not None
                         await verifier_addr.restore_session(
                             verifier_client.manifest.session_id,
                             archive,
                         )
+                        require_active()
                     client = verifier_client
                     _phase = "verifying"
-                    await _verify(live, verifier_client, verifier, actor_result)
+                    await _verify(live, verifier_client, verifier, actor_result, require_active)
                     accept_grade(live.trace.grade)
                 _phase = "cleanup"
 
         driver = asyncio.create_task(_drive())
         try:
-            # Unlike awaiting it, asyncio.wait leaves the driver running if this task is cancelled.
+            # asyncio.wait lets the owner close admission before interrupting the driver.
             done, _ = await asyncio.wait({driver}, timeout=rollout_timeout)
             if done:
                 await driver
             else:
                 rollout_expired = True
-                phase = _phase
-                if accepted is None and client is not None:
-                    await client.abandon_task()
-                if phase not in {"actor cleanup", "cleanup"}:
-                    driver.cancel()
-                _retain_cleanup(driver)
-                if accepted is None:
-                    detail = f"rollout timed out after {rollout_timeout:g}s during {phase}"
-                    logger.warning(detail)
-                    if run is None:
-                        failed = Trace.failed(detail)
-                        failed.stop_reason = "timeout"
-                    else:
-                        run.trace.status = "error"
-                        run.record(Step(source="system", error=detail))
-                        run.trace.stop_reason = "timeout"
         except asyncio.CancelledError as cancel:
             rollout_expired = True
-            if accepted is None and client is not None:
-                await client.abandon_task()
-            if accepted is None or _phase not in {"actor cleanup", "cleanup"}:
-                driver.cancel()
-            _retain_cleanup(driver)
             cancellation = cancel
-            if run is None:
-                failed = Trace.failed(f"[{_phase}] cancelled")
-                failed.status = "cancelled"
-            elif accepted is None:
-                run.trace.status = "cancelled"
         except Exception as exc:
             # Unlike str(exc), this keeps the __notes__ providers attach (e.g. env output).
             detail = "".join(traceback.format_exception_only(exc)).strip()
@@ -746,6 +735,35 @@ async def rollout(
                 logger.warning("rollout failed mid-run (%s): %s", _phase, detail)
                 run.trace.status = "error"
                 run.record(Step(source="system", error=f"[{_phase}] {detail}"))
+
+        if rollout_expired:
+            phase = _phase
+            _retain_cleanup(driver)
+            if not driver.done():
+                if accepted is None and client is not None:
+                    # An already submitted grade may still settle during abandonment.
+                    try:
+                        await join_cleanup(asyncio.create_task(client.abandon_task()))
+                    except asyncio.CancelledError as cancel:
+                        cancellation = cancellation or cancel
+                if phase not in {"actor cleanup", "cleanup"}:
+                    driver.cancel()
+            if cancellation is not None:
+                if run is None:
+                    failed = Trace.failed(f"[{phase}] cancelled")
+                    failed.status = "cancelled"
+                elif accepted is None:
+                    run.trace.status = "cancelled"
+            elif accepted is None:
+                detail = f"rollout timed out after {rollout_timeout:g}s during {phase}"
+                logger.warning(detail)
+                if run is None:
+                    failed = Trace.failed(detail)
+                    failed.stop_reason = "timeout"
+                else:
+                    run.trace.status = "error"
+                    run.record(Step(source="system", error=detail))
+                    run.trace.stop_reason = "timeout"
         accepting_grades = False
         if accepted is not None:
             trace = accepted
