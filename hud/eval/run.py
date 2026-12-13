@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from .task import Task
 
 logger = logging.getLogger("hud.eval.run")
+_PENDING_CLEANUP: set[asyncio.Task[None]] = set()
 
 
 def validate_rollout_timeouts(
@@ -575,8 +576,11 @@ async def rollout(
 
                 async def close_actor() -> None:
                     cleanup = asyncio.create_task(actor.aclose())
-                    cleanup.add_done_callback(_consume_task_result)
-                    await asyncio.shield(cleanup)
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        _retain_cleanup(cleanup)
+                        raise
 
                 scope.push_async_callback(close_actor)
                 addr = await actor.enter_async_context(runtime(task))
@@ -701,7 +705,7 @@ async def rollout(
                     await client.abandon_task()
                 if phase not in {"actor cleanup", "cleanup"}:
                     driver.cancel()
-                driver.add_done_callback(_consume_task_result)
+                _retain_cleanup(driver)
                 if accepted is None:
                     detail = f"rollout timed out after {rollout_timeout:g}s during {phase}"
                     logger.warning(detail)
@@ -718,7 +722,7 @@ async def rollout(
                 await client.abandon_task()
             if accepted is None or _phase not in {"actor cleanup", "cleanup"}:
                 driver.cancel()
-            driver.add_done_callback(_consume_task_result)
+            _retain_cleanup(driver)
             cancellation = cancel
             if run is None:
                 failed = Trace.failed(f"[{_phase}] cancelled")
@@ -772,6 +776,13 @@ async def rollout(
     return trace
 
 
-def _consume_task_result(task: asyncio.Future[Any]) -> None:
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        task.result()
+def _retain_cleanup(task: asyncio.Task[None]) -> None:
+    """Own detached rollout work until the provider finishes releasing resources."""
+    _PENDING_CLEANUP.add(task)
+    task.add_done_callback(_cleanup_finished)
+
+
+def _cleanup_finished(task: asyncio.Task[None]) -> None:
+    _PENDING_CLEANUP.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning("Deferred rollout cleanup failed", exc_info=error)
