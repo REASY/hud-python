@@ -24,13 +24,15 @@ from hud.telemetry.context import set_trace_context
 from tests.fixtures.agents import ScriptedAgent
 from tests.fixtures.asgi import mcp_server
 from tests.fixtures.environments import checked
+from tests.fixtures.services import Reply
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from hud import Run
+    from hud.utils.serialization import JsonObject
     from tests.conftest import HudEnv
-    from tests.fixtures.services import FakeServices
+    from tests.fixtures.services import FakeServices, Request
 
 JOB_ENTER = "/v2/trace/job/{id}/enter"
 TRACE_ENTER = "/v2/trace/{id}/enter"
@@ -146,6 +148,30 @@ async def test_a_graded_rollout_reports_its_reward_evaluation_and_metadata(
     assert graded["subscores"][0]["info"] == {"seen": True}
 
 
+async def test_a_trace_exit_retry_keeps_the_original_metadata(reporting: FakeServices) -> None:
+    usage: JsonObject = {"tokens": 3}
+    loop = asyncio.get_running_loop()
+
+    class Metered(Agent):
+        async def __call__(self, run: Run) -> None:
+            run.trace.extra["usage"] = usage
+            run.trace.content = "yes"
+
+    def reject_first(request: Request) -> Reply:
+        if len(reporting.requests("api", "POST", request.path)) == 1:
+            loop.call_soon_threadsafe(usage.update, {"tokens": 99})
+            return Reply(status=503, json={})
+        return Reply(json={})
+
+    reporting.route("api", "POST", TRACE_EXIT, handler=reject_first)
+    await Task(env="checked", id="check").run(Metered(), runtime=LocalRuntime(checked()))
+
+    first, retry = reporting.bodies("api", "POST", TRACE_EXIT)
+    assert first["metadata"] == {"usage": {"tokens": 3}}
+    assert usage == {"tokens": 99}
+    assert retry == first
+
+
 async def test_a_rollout_whose_agent_raised_reports_its_error_beside_its_grade(
     reporting: FakeServices,
 ) -> None:
@@ -179,6 +205,20 @@ async def test_a_rollout_that_never_launched_reports_where_it_failed(
     assert "evaluation_result" not in exited
     assert exited["error"].startswith("[provisioning] ")
     assert "no host" in exited["error"]
+
+
+async def test_an_agent_cancelling_its_rollout_closes_the_trace(reporting: FakeServices) -> None:
+    class Stop(Agent):
+        async def __call__(self, run: Run) -> None:
+            raise asyncio.CancelledError("agent stopped")
+
+    with pytest.raises(asyncio.CancelledError, match="agent stopped"):
+        await rollout(Task(env="checked", id="check"), Stop(), runtime=LocalRuntime(checked()))
+
+    (entered,) = reporting.requests("api", "POST", TRACE_ENTER)
+    (exited,) = reporting.requests("api", "POST", TRACE_EXIT)
+    assert exited.path == entered.path.removesuffix("enter") + "exit"
+    assert exited.json["status"] == "cancelled"
 
 
 async def test_a_cancelled_rollout_still_closes_its_trace(reporting: FakeServices) -> None:

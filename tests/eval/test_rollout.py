@@ -4,8 +4,10 @@ deadline did decides the run's reward, status and error."""
 from __future__ import annotations
 
 import asyncio
+import gc
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
+from weakref import WeakSet
 
 import mcp.types as mcp_types
 import pytest
@@ -484,3 +486,81 @@ async def test_a_rollout_timeout_in_teardown_keeps_the_grade_and_lets_teardown_f
     assert trace.error is not None
     assert "during actor cleanup" in trace.error
     await eventually(lambda: events == ["torn down"])
+
+
+async def test_a_timed_out_rollout_keeps_the_providers_pending_release_alive() -> None:
+    released = asyncio.Event()
+    waiters: WeakSet[asyncio.Event] = WeakSet()
+
+    @asynccontextmanager
+    async def place(task: Task) -> AsyncGenerator[Runtime]:
+        async with LocalRuntime(checked())(task) as runtime:
+            yield runtime
+        ready = asyncio.Event()
+        waiters.add(ready)
+        await ready.wait()
+        released.set()
+
+    task = Task(env="checked", id="check")
+    (trace,) = (await task.run(ScriptedAgent("yes"), runtime=place, rollout_timeout=1)).traces
+    assert (trace.status, trace.stop_reason, trace.reward) == ("error", "timeout", 1.0)
+
+    gc.collect()
+    for waiter in waiters:
+        waiter.set()
+    await asyncio.wait_for(released.wait(), 2)
+
+
+@pytest.mark.parametrize("stage", ["placement", "agent"])
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
+async def test_a_rollout_stops_advancing_when_a_stage_returns_during_shutdown(
+    stage: str, stop: str
+) -> None:
+    env = Environment("late")
+    waiting = asyncio.Event()
+    released = asyncio.Event()
+    events: list[str] = []
+
+    async def finish_on_cancel() -> None:
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return
+
+    @env.template()
+    async def solve():
+        events.append("setup")
+        yield "solve"
+        events.append("grade")
+        yield 1.0
+
+    @asynccontextmanager
+    async def place(task: Task) -> AsyncGenerator[Runtime]:
+        try:
+            async with LocalRuntime(env)(task) as runtime:
+                if stage == "placement":
+                    await finish_on_cancel()
+                yield runtime
+        finally:
+            released.set()
+
+    class Answer(Agent):
+        async def __call__(self, run: Run) -> None:
+            events.append("agent")
+            if stage == "agent":
+                await finish_on_cancel()
+
+    pending = asyncio.create_task(
+        solve().run(Answer(), runtime=place, rollout_timeout=1 if stop == "timeout" else None)
+    )
+    await asyncio.wait_for(waiting.wait(), 5)
+    if stop == "cancel":
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    else:
+        (trace,) = (await pending).traces
+        assert (trace.status, trace.stop_reason) == ("error", "timeout")
+    await asyncio.wait_for(released.wait(), 5)
+    assert events == ([] if stage == "placement" else ["setup", "agent"])
