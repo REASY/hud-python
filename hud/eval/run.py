@@ -782,16 +782,35 @@ async def rollout(
         trace.job_id = job_id
         trace.group_id = group_id
         trace.slug = task.slug
-        exit_trace = trace_exit(
-            trace, model=agent_model, parent_trace_id=parent_trace_id, started_at=started_at
+        delivery = asyncio.create_task(
+            trace_exit(
+                trace, model=agent_model, parent_trace_id=parent_trace_id, started_at=started_at
+            )
         )
+        if cancellation is None:
+            try:
+                await asyncio.shield(delivery)
+            except asyncio.CancelledError as cancel:
+                cancellation = cancel
         if cancellation is not None:
-            # The platform still closes the trace; a hung report must not hold the cancel.
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(exit_trace, timeout=5.0)
+            await _finish_exit_on_cancel(delivery)
             raise cancellation
-        await exit_trace
     return trace
+
+
+async def _finish_exit_on_cancel(delivery: asyncio.Task[None]) -> None:
+    """Give the original exit report one shared grace period across repeated cancellation."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    _retain_cleanup(delivery)
+    while not delivery.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logger.warning("Trace exit delivery exceeded the cancellation deadline")
+            delivery.cancel()
+            return
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({delivery}, timeout=remaining)
 
 
 def _retain_cleanup(task: asyncio.Task[None]) -> None:
