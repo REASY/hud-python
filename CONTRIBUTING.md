@@ -37,10 +37,10 @@ CI runs the full suite; locally, run what you touched:
 
 ```bash
 uv run pytest tests/cli -n auto        # one area, in parallel
-uv run pytest -n auto                  # everything not marked e2e
+uv run pytest --asyncio-debug -n auto  # everything not marked e2e
 ```
 
-Tests run on Python 3.11 and 3.12 in CI. The template scenarios in
+CI enables asyncio debug mode for this suite on Python 3.11 and 3.12. The template scenarios in
 `tests/e2e/test_templates.py` take each `hud init` template to a graded rollout
 and install its packages, so they need network access to PyPI.
 
@@ -64,7 +64,8 @@ seconds and the relay submission join at ten seconds. Run the lifecycle
 scenarios with asyncio diagnostics enabled.
 
 ```bash
-uv run pytest --asyncio-debug tests/capabilities/test_ssh.py tests/environment/test_control_channel.py
+uv run pytest --asyncio-debug tests/capabilities/test_ssh.py tests/environment/test_control_channel.py \
+  tests/eval/test_rollout.py tests/telemetry/test_platform_records.py tests/telemetry/test_sink_failures.py
 ```
 
 The Codex checkpoint scenarios run with a working Linux bubblewrap workspace, including on
